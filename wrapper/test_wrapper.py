@@ -11,11 +11,15 @@ JAR = Path(__file__).with_name("worldgend-wrap.jar")
 
 FAKE_ENGINE = """#!/bin/sh
 mkdir -p "$WORLDGEND_HOME"
-echo "$@" > "$WORLDGEND_HOME/args.txt"
+printf '%s\\n' "$@" > "$WORLDGEND_HOME/args.txt"
+result=orion_result.txt
+for arg do
+    if [ "$arg" = scheduler=mosaic ]; then result=mosaic_result.txt; fi
+done
 echo "WGD_PROGRESS completed=5 total=10 elapsedMs=500" > "$WORLDGEND_HOME/progress.txt"
 sleep 0.6
-echo "ok=100 failed=${FAKE_FAILED:-0} totalMs=2000" > "$WORLDGEND_HOME/orion_result.txt"
-echo "MSPC fake 1.0" >> "$WORLDGEND_HOME/orion_result.txt"
+echo "ok=100 failed=${FAKE_FAILED:-0} totalMs=2000" > "$WORLDGEND_HOME/$result"
+echo "MSPC fake 1.0" >> "$WORLDGEND_HOME/$result"
 exit ${FAKE_EXIT:-0}
 """
 
@@ -57,6 +61,22 @@ class WrapperTest(unittest.TestCase):
         self.assertEqual(r.returncode, 2)
         self.assertFalse(self.home.exists())
 
+    def test_child_jvm_args_preserve_order_and_whitespace(self):
+        r = self.wrap("--jvm-arg=-Xms12g", "--jvm-arg", "-XX:+AlwaysPreTouch",
+                      "--jvm-arg=-Dlabel=with spaces")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(json.loads(r.stdout)["chunks_per_s"], 50)
+        self.assertEqual((self.home / "args.txt").read_text().splitlines()[-3:], [
+            "jvm-arg=-Xms12g", "jvm-arg=-XX:+AlwaysPreTouch", "jvm-arg=-Dlabel=with spaces",
+        ])
+
+    def test_minecraft_263_and_orion_59_one_shot(self):
+        r = self.wrap("--mc-version", "26.3", "--scheduler", "orion5.9", "--size", "16")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(json.loads(r.stdout)["config"]["mc_version"], "26.3")
+        self.assertIn("version=26.3", (self.home / "args.txt").read_text().split())
+        self.assertIn("scheduler=orion5.9", (self.home / "args.txt").read_text().split())
+
     def test_bad_scheduler_and_seed(self):
         self.assertEqual(self.wrap("--run", "--scheduler", "nope").returncode, 2)
         self.assertEqual(self.wrap("--run", "--seed", "abc").returncode, 2)
@@ -81,6 +101,35 @@ class WrapperTest(unittest.TestCase):
         (self.dir / "worldgend.toml").write_text(f'home = "{self.dir}/other"\n')
         cfg = tomllib.loads(self.wrap("--dump-config").stdout)
         self.assertEqual(cfg["home"], str(self.home))
+
+    def test_benchmark_preset_dump_is_reusable(self):
+        dump = self.wrap("--preset", "orion59-65k", "--dump-config")
+        self.assertEqual(dump.returncode, 0, dump.stderr)
+        cfg = tomllib.loads(dump.stdout)
+        keys = ("mc_version", "scheduler", "size", "seed", "heap", "workers", "gc", "pretouch", "save")
+        self.assertEqual(tuple(cfg[key] for key in keys),
+                         ("26.3", "orion5.9", 256, 69, 16, 7, "parallel", True, False))
+        self.assertIn("-Dorion.maxinflight=32", cfg["jvm_args"])
+        (self.dir / "worldgend.toml").write_text(dump.stdout)
+        self.assertEqual(tomllib.loads(self.wrap("--dump-config").stdout), cfg)
+
+    def test_session_benchmark_preset_and_explicit_overrides_reach_worker(self):
+        r = self.wrap("--session", "--jvm-arg=-Dcustom=last",
+                      stdin="run size=16 preset=orion59-65k heap=12\nquit\n")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        result = next(o for o in self.lines(r) if o.get("event") == "result")
+        self.assertEqual(result["config"]["jvm_args"][-1], "-Dcustom=last")
+        args = (self.home / "args.txt").read_text().splitlines()
+        for value in ("version=26.3", "scheduler=orion5.9", "size=16", "heap=12", "workers=7",
+                      "gc=parallel", "pretouch=true", "save=off", "jvm-arg=-Dorion.maxinflight=32"):
+            self.assertIn(value, args)
+        self.assertEqual(args[-1], "jvm-arg=-Dcustom=last")
+
+    def test_mosaic_control_reports_throughput(self):
+        r = self.wrap("--scheduler=mosaic", "--gc=g1", "--pretouch")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(json.loads(r.stdout)["chunks_per_s"], 50)
+        self.assertTrue((self.home / "mosaic_result.txt").is_file())
 
     def test_toml_unknown_key_and_missing_explicit(self):
         (self.dir / "worldgend.toml").write_text("sise = 32\n")
@@ -110,6 +159,12 @@ class WrapperTest(unittest.TestCase):
         out = self.lines(r)
         self.assertEqual(out[-1]["event"], "result")
         self.assertIn("size=48", (self.home / "args.txt").read_text())
+
+    def test_session_fetch_uses_selected_version(self):
+        r = self.wrap("--session", stdin="set mc_version=26.3\nfetch\nquit\n")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.lines(r)[1], {"ok": True, "cmd": "fetch", "exit": 0})
+        self.assertEqual((self.home / "args.txt").read_text().split(), ["fetch", "version=26.3"])
 
     def test_session_no_implicit_run_after_command(self):
         out = self.lines(self.wrap(stdin="size=48\nshow\n"))

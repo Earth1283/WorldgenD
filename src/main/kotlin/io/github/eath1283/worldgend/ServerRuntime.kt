@@ -12,7 +12,13 @@ class DiscoveredServer(val jar: File, val classpath: List<File>) {
 }
 
 object ServerRuntime {
-    fun discover(serversDir: File): DiscoveredServer {
+    fun discover(serversDir: File, selectedJar: File? = null): DiscoveredServer {
+        val jar = selectedJar ?: findJar(serversDir)
+        require(jar.isFile) { "Server jar not found: ${jar.absolutePath}" }
+        return if (isBundlerJar(jar)) unpackBundler(jar, serversDir) else DiscoveredServer(jar, emptyList())
+    }
+
+    private fun findJar(serversDir: File): File {
         if (!serversDir.isDirectory) {
             error("No '${serversDir.name}' directory next to the working dir (${serversDir.absolutePath}). Drop the official server jar there.")
         }
@@ -23,7 +29,7 @@ object ServerRuntime {
         if (jars.size > 1) {
             System.err.println("Multiple jars in ${serversDir.absolutePath}, hammering ${jar.name}")
         }
-        return if (isBundlerJar(jar)) unpackBundler(jar, serversDir) else DiscoveredServer(jar, emptyList())
+        return jar
     }
 
     private fun isBundlerJar(jar: File): Boolean =

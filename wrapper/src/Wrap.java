@@ -26,17 +26,20 @@ import java.util.regex.Pattern;
 /** Flag and stdin/stdout front end for worldgend. Runs the bundled launcher (Main) as a child JVM. */
 public final class Wrap {
     static final int EXIT_CONFIG = 2, EXIT_ENV = 3, EXIT_FAILED = 4, MIN_JAVA = 25;
-    static final List<String> SCHEDULERS = Arrays.asList("orion5.7", "orion5", "mosaic");
     static final List<String> KEYS = Arrays.asList(
-        "seed", "size", "scheduler", "heap", "workers", "save", "verbose", "mc_version", "home");
+        "seed", "size", "scheduler", "heap", "gc", "pretouch", "workers", "save",
+        "verbose", "mc_version", "home", "jvm_args");
     static final List<String> JAR_COMMANDS = Arrays.asList(
         "run", "generate", "set", "show", "fetch", "help", "?", "quit", "exit", "q");
     static final Pattern PROGRESS = Pattern.compile("WGD_PROGRESS completed=(\\d+) total=(\\d+) elapsedMs=(\\d+)");
     static final Pattern RESULT = Pattern.compile("ok=(\\d+) failed=(\\d+) totalMs=(\\d+)");
     static final String USAGE = String.join("\n",
         "usage: java -jar worldgend-wrap.jar [options]",
-        "  --seed N|random  --size N  --scheduler orion5.7|orion5|mosaic  --heap auto|N[g]",
+        "  --preset " + Main.ORION_BENCHMARK + "  use the Minecraft 26.3 Orion 5.9 benchmark settings",
+        "  --seed N|random  --size N  --heap auto|N[g]  --gc parallel|g1|zgc  --pretouch|--no-pretouch",
+        "  --scheduler " + String.join("|", Main.SCHEDULERS),
         "  --workers auto|N  --save|--no-save  --verbose|--no-verbose  --mc-version X  --home DIR",
+        "  --jvm-arg=ARG  pass an option to the generation JVM (repeatable)",
         "  --config FILE  --format text|json  --no-progress  --dump-config",
         "  --run      one run from flags (default when any setting flag is given)",
         "  --session  line protocol on stdin/stdout (default when stdin is piped)",
@@ -92,23 +95,27 @@ public final class Wrap {
 
     static final class Config {
         final Map<String, Object> values = new LinkedHashMap<>();
+        final List<String> startupJvmArgs = new ArrayList<>();
 
         Config() {
             values.put("seed", 69L);
             values.put("size", 96);
             values.put("scheduler", "orion5.7");
             values.put("heap", "auto");
+            values.put("gc", "parallel");
+            values.put("pretouch", false);
             values.put("workers", "auto");
             values.put("save", true);
             values.put("verbose", false);
             values.put("mc_version", "26.1.1");
             values.put("home", Paths.get("worldgend-data").toAbsolutePath().toString());
+            values.put("jvm_args", new ArrayList<String>());
             String home = System.getenv("WORLDGEND_HOME");
             if (home != null && !home.isEmpty()) set("home", home);
         }
 
         static String canonical(String key) {
-            String k = key.replace('-', '_');
+            String k = key.equals("version") ? "mc_version" : key.replace('-', '_');
             if (!KEYS.contains(k)) throw new WrapError("unknown setting '" + key + "' (known: " + String.join(", ", KEYS) + ")");
             return k;
         }
@@ -120,14 +127,21 @@ public final class Wrap {
                 case "seed": v = seed(raw); break;
                 case "size": v = (int) number(k, raw, 16, 1 << 20, 16); break;
                 case "scheduler":
-                    if (!SCHEDULERS.contains(String.valueOf(raw))) throw new WrapError("scheduler: must be one of " + SCHEDULERS);
+                    if (!Main.SCHEDULERS.contains(String.valueOf(raw))) throw new WrapError("scheduler: must be one of " + Main.SCHEDULERS);
                     v = String.valueOf(raw);
                     break;
                 case "heap": v = autoOr(k, raw, true); break;
+                case "gc":
+                    v = String.valueOf(raw);
+                    if (!Main.COLLECTORS.contains(v)) throw new WrapError("gc: must be one of " + Main.COLLECTORS);
+                    break;
                 case "workers": v = autoOr(k, raw, false); break;
-                case "save": case "verbose": v = bool(k, raw); break;
+                case "save": case "verbose": case "pretouch": v = bool(k, raw); break;
+                case "jvm_args":
+                    v = jvmArgs(raw instanceof String ? Json.parse((String) raw) : raw);
+                    break;
                 case "mc_version":
-                    if (!String.valueOf(raw).matches("[0-9A-Za-z._-]+")) throw new WrapError("mc_version: invalid value '" + raw + "'");
+                    if (!Main.validVersion(String.valueOf(raw))) throw new WrapError("mc_version: invalid value '" + raw + "'");
                     v = String.valueOf(raw);
                     break;
                 default:
@@ -136,6 +150,48 @@ public final class Wrap {
             }
             values.put(k, v);
             return k;
+        }
+
+        static List<String> jvmArgs(Object raw) {
+            if (!(raw instanceof List)) throw new WrapError("jvm_args: expected an array of JVM options");
+            List<String> args = new ArrayList<>();
+            for (Object value : (List<?>) raw) {
+                if (!(value instanceof String) || ((String) value).trim().isEmpty()) {
+                    throw new WrapError("jvm_args: each option must be a nonempty string");
+                }
+                args.add((String) value);
+            }
+            return args;
+        }
+
+        Map<String, Object> apply(Map<String, Object> settings) {
+            Map<String, Object> changed = new LinkedHashMap<>();
+            if (settings.containsKey("preset")) {
+                if (!Main.ORION_BENCHMARK.equals(settings.get("preset"))) {
+                    throw new WrapError("preset: available preset is " + Main.ORION_BENCHMARK);
+                }
+                Main.benchmarkSettings().forEach((key, value) -> changed.put(key, values.get(set(key, value))));
+                changed.put("jvm_args", values.get(set("jvm_args", Main.ORION_BENCHMARK_JVM_ARGS)));
+            }
+            for (Map.Entry<String, Object> entry : settings.entrySet()) {
+                if (!entry.getKey().equals("preset")) {
+                    String k = set(entry.getKey(), entry.getValue());
+                    changed.put(k, values.get(k));
+                }
+            }
+            return changed;
+        }
+
+        List<String> workerJvmArgs() {
+            List<String> args = jvmArgs(values.get("jvm_args"));
+            args.addAll(startupJvmArgs);
+            return args;
+        }
+
+        Map<String, Object> snapshot() {
+            Map<String, Object> effective = new LinkedHashMap<>(values);
+            effective.put("jvm_args", workerJvmArgs());
+            return effective;
         }
 
         static long seed(Object raw) {
@@ -192,6 +248,12 @@ public final class Wrap {
         }
 
         static Object tomlValue(String v, String where) {
+            if (v.startsWith("[")) {
+                Json parser = new Json(v);
+                Object array = parser.value();
+                tomlTail(v.substring(parser.i), where);
+                return array;
+            }
             if (v.startsWith("\"")) {
                 StringBuilder sb = new StringBuilder();
                 int i = 1;
@@ -240,7 +302,7 @@ public final class Wrap {
 
         String toToml() {
             StringBuilder sb = new StringBuilder();
-            for (Map.Entry<String, Object> e : values.entrySet()) {
+            for (Map.Entry<String, Object> e : snapshot().entrySet()) {
                 sb.append(e.getKey()).append(" = ");
                 Json.write(sb, e.getValue());
                 sb.append('\n');
@@ -457,9 +519,12 @@ public final class Wrap {
 
     static String[] runArgs(Config cfg) {
         Map<String, Object> v = cfg.values;
-        return new String[] {"run", "seed=" + v.get("seed"), "size=" + v.get("size"), "scheduler=" + v.get("scheduler"),
+        List<String> args = new ArrayList<>(Arrays.asList("run", "seed=" + v.get("seed"), "size=" + v.get("size"), "scheduler=" + v.get("scheduler"),
             "heap=" + v.get("heap"), "workers=" + v.get("workers"), "save=" + ((Boolean) v.get("save") ? "on" : "off"),
-            "verbose=" + ((Boolean) v.get("verbose") ? "on" : "off"), "version=" + v.get("mc_version")};
+            "verbose=" + ((Boolean) v.get("verbose") ? "on" : "off"), "version=" + v.get("mc_version"),
+            "gc=" + v.get("gc"), "pretouch=" + v.get("pretouch")));
+        for (String arg : cfg.workerJvmArgs()) args.add("jvm-arg=" + arg);
+        return args.toArray(new String[0]);
     }
 
     static Process spawn(Config cfg, String... jarArgs) throws IOException {
@@ -531,20 +596,20 @@ public final class Wrap {
         Path home = Paths.get((String) cfg.values.get("home"));
         Files.createDirectories(home);
         Files.deleteIfExists(home.resolve("progress.txt"));
-        Files.deleteIfExists(home.resolve("orion_result.txt"));
+        Path res = home.resolve(Main.resultFile((String) cfg.values.get("scheduler")));
+        Files.deleteIfExists(res);
         long start = System.nanoTime();
         int code = await(spawn(cfg, runArgs(cfg)), onProgress, home.resolve("progress.txt"));
         Path log = home.resolve("last-run.log");
         Map<String, Object> s = map("ok", true, "event", "result", "exit", code,
             "elapsed_s", round((System.nanoTime() - start) / 1e9, 1), "log", log.toString(),
-            "config", new LinkedHashMap<>(cfg.values));
+            "config", cfg.snapshot());
         if (code != 0) {
             s.put("ok", false);
             s.put("error", "engine exited " + code);
             s.put("log_tail", tailLines(log, 15));
             return new Outcome(s, code);
         }
-        Path res = home.resolve("orion_result.txt");
         List<String> lines = Files.exists(res) ? Files.readAllLines(res, StandardCharsets.UTF_8) : new ArrayList<String>();
         Matcher m = lines.isEmpty() ? null : RESULT.matcher(lines.get(0));
         if (m == null || !m.find()) {
@@ -664,18 +729,19 @@ public final class Wrap {
                 case "get": {
                     if (pos.isEmpty()) throw new WrapError("usage: get <key>");
                     String key = Config.canonical(pos.get(0));
-                    emit(map("ok", true, "cmd", "get", "key", key, "value", cfg.values.get(key)));
+                    emit(map("ok", true, "cmd", "get", "key", key, "value", cfg.snapshot().get(key)));
                     break;
                 }
-                case "show": emit(map("ok", true, "cmd", "show", "config", new LinkedHashMap<>(cfg.values))); break;
+                case "show": emit(map("ok", true, "cmd", "show", "config", cfg.snapshot())); break;
                 case "load":
                     cfg.loadToml(Paths.get(pos.isEmpty() ? "worldgend.toml" : pos.get(0)));
-                    emit(map("ok", true, "cmd", "load", "config", new LinkedHashMap<>(cfg.values)));
+                    emit(map("ok", true, "cmd", "load", "config", cfg.snapshot()));
                     break;
                 case "dump": emit(map("ok", true, "cmd", "dump", "toml", cfg.toToml())); break;
                 case "ping": emit(map("ok", true, "cmd", "ping")); break;
                 case "fetch": {
-                    int code = await(spawn(cfg, "fetch"), null, Paths.get((String) cfg.values.get("home"), "progress.txt"));
+                    int code = await(spawn(cfg, "fetch", "version=" + cfg.values.get("mc_version")), null,
+                        Paths.get((String) cfg.values.get("home"), "progress.txt"));
                     emit(map("ok", code == 0, "cmd", "fetch", "exit", code));
                     break;
                 }
@@ -692,11 +758,7 @@ public final class Wrap {
         }
 
         Map<String, Object> apply(Map<String, Object> pairs) {
-            Map<String, Object> changed = new LinkedHashMap<>();
-            for (Map.Entry<String, Object> e : pairs.entrySet()) {
-                String k = cfg.set(e.getKey(), e.getValue());
-                changed.put(k, cfg.values.get(k));
-            }
+            Map<String, Object> changed = cfg.apply(pairs);
             if (!pairs.isEmpty()) configured = true;
             return changed;
         }
@@ -717,6 +779,7 @@ public final class Wrap {
         String format = null;
         try {
             Map<String, Object> given = new LinkedHashMap<>();
+            List<String> jvmArgs = new ArrayList<>();
             String config = null;
             boolean noProgress = false, dump = false, runFlag = false, sessionFlag = false;
             for (int i = 0; i < args.length; i++) {
@@ -725,8 +788,8 @@ public final class Wrap {
                 if (a.startsWith("--") && eq > 0) { val = a.substring(eq + 1); a = a.substring(0, eq); }
                 switch (a) {
                     case "-h": case "--help": System.out.println(USAGE); return 0;
-                    case "--save": case "--verbose": given.put(a.substring(2), true); continue;
-                    case "--no-save": case "--no-verbose": given.put(a.substring(5), false); continue;
+                    case "--save": case "--verbose": case "--pretouch": given.put(a.substring(2), true); continue;
+                    case "--no-save": case "--no-verbose": case "--no-pretouch": given.put(a.substring(5), false); continue;
                     case "--no-progress": noProgress = true; continue;
                     case "--dump-config": dump = true; continue;
                     case "--run": runFlag = true; continue;
@@ -735,7 +798,8 @@ public final class Wrap {
                 }
                 if (!a.startsWith("--")) throw new WrapError("unexpected argument '" + a + "' (try --help)");
                 String name = a.substring(2);
-                if (!name.equals("config") && !name.equals("format")) Config.canonical(name);
+                if (!name.equals("config") && !name.equals("format") && !name.equals("jvm-arg")
+                        && !name.equals("preset")) Config.canonical(name);
                 if (val == null) {
                     if (i + 1 >= args.length) throw new WrapError(a + " needs a value");
                     val = args[++i];
@@ -744,6 +808,9 @@ public final class Wrap {
                 else if (name.equals("format")) {
                     if (!val.equals("text") && !val.equals("json")) throw new WrapError("format: must be text or json");
                     format = val;
+                } else if (name.equals("jvm-arg")) {
+                    if (val.trim().isEmpty()) throw new WrapError("--jvm-arg needs a JVM option");
+                    jvmArgs.add(val);
                 } else given.put(name, val);
             }
             Config cfg = new Config();
@@ -751,8 +818,9 @@ public final class Wrap {
             else if (Files.isRegularFile(Paths.get("worldgend.toml"))) cfg.loadToml(Paths.get("worldgend.toml"));
             String home = System.getenv("WORLDGEND_HOME");
             if (home != null && !home.isEmpty()) cfg.set("home", home);
-            for (Map.Entry<String, Object> e : given.entrySet()) cfg.set(e.getKey(), e.getValue());
-            boolean flags = !given.isEmpty();
+            cfg.apply(given);
+            cfg.startupJvmArgs.addAll(jvmArgs);
+            boolean flags = !given.isEmpty() || !jvmArgs.isEmpty();
             if (format == null) format = terminal() ? "text" : "json";
 
             if (dump) {

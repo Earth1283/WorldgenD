@@ -78,7 +78,8 @@ private fun generateWorld() {
     val serversDir = File(System.getProperty("user.dir"), "servers")
     val callTelemetry = if (System.getProperty("call.telemetry", "false").toBoolean())
         File(serversDir.parentFile, "call_telemetry.log").apply { writeText("") } else null
-    val discovered = ServerRuntime.discover(serversDir)
+    val selectedJar = System.getProperty("worldgen.serverjar")?.let(::File)
+    val discovered = ServerRuntime.discover(serversDir, selectedJar)
     println("Hammering ${discovered.jar} (${discovered.classpath.size} bundled libraries)")
 
     val loader = discovered.newClassLoader()
