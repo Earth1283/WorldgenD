@@ -268,10 +268,11 @@ private fun generateWorld() {
     // disabling structure search collapses the dependency radius and relieves
     // the scarcity #50/#51/#54 pinned as the real ceiling.
     val generateStructures = System.getProperty("worldgen.generateStructures", "true").toBoolean()
+    val syncChunkWrites = System.getProperty("worldgen.syncChunkWrites", "false").toBoolean()
     val worldSeed = System.getProperty("worldgen.seed", "69").toLong()
     println("World seed: $worldSeed")
     val propertiesFile = File(runDir, "server.properties")
-        .apply { writeText("level-seed=$worldSeed\ngenerate-structures=$generateStructures\n") }
+        .apply { writeText("level-seed=$worldSeed\ngenerate-structures=$generateStructures\nsync-chunk-writes=$syncChunkWrites\n") }
     val cDedicatedServerSettings = mc.c("net.minecraft.server.dedicated.DedicatedServerSettings")
     val dedicatedServerSettings = mc.new(
         cDedicatedServerSettings, arrayOf(Path::class.java), arrayOf(propertiesFile.toPath())
@@ -830,6 +831,7 @@ private fun generateWorld() {
                 "orion5.5" -> System.getProperty("orion.c1gc.pressure", "0.5").toDouble()
                 else -> 0.0
             },
+            maxPendingWrites = Integer.getInteger("orion.c1gc.maxPendingWrites", C1GC.MAX_PENDING_WRITES),
         ) else null
         val featureOrderMode = System.getProperty("orion.deterministicFeatures")
         // Verified together at tile 2 with -Dorion.targetShift=100: 0/1024 block-position
@@ -964,12 +966,15 @@ private fun generateWorld() {
             resultFile.writeText("THREW: ${t.stackTraceToString()}\n")
             throw t
         }
+        val fillMs = (System.nanoTime() - overallStart) / 1_000_000
         val pendingAfterFill = pendingServerTasks.call(dedicatedServer)
+        val flushStart = System.nanoTime()
         evictor?.flush()
         c1gc?.flush()
+        val flushMs = (System.nanoTime() - flushStart) / 1_000_000
         val totalMs = (System.nanoTime() - overallStart) / 1_000_000
         resultFile.writeText(
-            "scheduler=$schedulerMode ok=${result.ok} failed=${result.failed} totalMs=$totalMs\n${mspcSummary(orion.chunkMspc)}\n" +
+            "scheduler=$schedulerMode ok=${result.ok} failed=${result.failed} totalMs=$totalMs fillMs=$fillMs flushMs=$flushMs\n${mspcSummary(orion.chunkMspc)}\n" +
                 "parallelSteps ${OrionParallelSteps.report()}\n${poolReport()}\n" +
                 (if (schedulerMode == "orion5.1" || schedulerMode == "orion5.2" || schedulerMode == "orion5.5" || schedulerMode == "orion5.6" || (schedulerMode == "orion5.7" || (schedulerMode == "orion5.8" || schedulerMode == "orion5.9"))) "densitySimd ${DensityBatch.report()}\n" else "") +
                 (if (schedulerMode == "orion5.3" || schedulerMode == "orion5.4" || schedulerMode == "orion5.5" || schedulerMode == "orion5.6" || (schedulerMode == "orion5.7" || (schedulerMode == "orion5.8" || schedulerMode == "orion5.9")))
@@ -990,9 +995,9 @@ private fun generateWorld() {
                     "noiseCell ${if (hasLegacyNoiseCell) DensityCellPatch.report() else "not_applicable"}\n" else "") +
                 (if (LightSwapPatch.enabled) "lightSwap ${LightSwapPatch.report()}\n" else "") +
                 (if (OrionTrace.enabled) "${OrionTrace.summary}\n" else "") +
-                (if (schedulerMode == "orion5.5" || schedulerMode == "orion5.6" || (schedulerMode == "orion5.7" || (schedulerMode == "orion5.8" || schedulerMode == "orion5.9"))) "regionFileVersion ${regionFileVersionReport(mc)}\n" else "")
+                (if (schedulerMode == "orion5.5" || schedulerMode == "orion5.6" || (schedulerMode == "orion5.7" || (schedulerMode == "orion5.8" || schedulerMode == "orion5.9"))) "regionFileVersion ${regionFileVersionReport(mc)} syncChunkWrites=$syncChunkWrites\n" else "")
         )
-        println("Done: ${result.ok} chunks generated, ${result.failed} failed in ${totalMs}ms.")
+        println("Done: ${result.ok} chunks generated, ${result.failed} failed in ${totalMs}ms (fill=${fillMs}ms, flush=${flushMs}ms).")
         saveWorldIfRequested()
         return
     }

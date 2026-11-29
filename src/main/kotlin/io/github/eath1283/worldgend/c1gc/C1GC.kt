@@ -7,8 +7,9 @@ import java.lang.management.ManagementFactory
 import java.lang.management.MemoryPoolMXBean
 import java.lang.management.MemoryType
 import java.util.concurrent.ArrayBlockingQueue
-import java.util.Collections
 import java.util.concurrent.CompletableFuture
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Semaphore
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
@@ -46,6 +47,58 @@ private class FrontierRing(private val capacity: Int) {
     fun occupancy() = size
 }
 
+// Bounds pending IOWorker writes so a slow disk backpressures serialization instead of piling up tags in heap.
+internal class PendingWriteGate(val limit: Int) {
+    init {
+        require(limit > 0) { "maxPendingWrites must be positive" }
+    }
+
+    private val permits = Semaphore(limit)
+    private val inFlight = ConcurrentHashMap.newKeySet<CompletableFuture<*>>()
+    private val active = AtomicInteger(0)
+    private val peak = AtomicInteger(0)
+    private val throttled = AtomicInteger(0)
+
+    fun activeCount() = active.get()
+    fun peakCount() = peak.get()
+    fun throttledCount() = throttled.get()
+
+    fun submit(write: () -> CompletableFuture<*>, onComplete: (Throwable?) -> Unit) {
+        if (!permits.tryAcquire()) {
+            throttled.incrementAndGet()
+            permits.acquireUninterruptibly()
+        }
+        val cur = active.incrementAndGet()
+        peak.accumulateAndGet(cur, Math::max)
+        var tracked = false
+        try {
+            val future = write()
+            // Register before attaching whenComplete so already-completed futures still clean up.
+            inFlight.add(future)
+            tracked = true
+            future.whenComplete { _, err ->
+                inFlight.remove(future)
+                active.decrementAndGet()
+                permits.release()
+                onComplete(err)
+            }
+        } catch (t: Throwable) {
+            if (!tracked) {
+                active.decrementAndGet()
+                permits.release()
+            }
+            throw t
+        }
+    }
+
+    fun awaitAll() {
+        val outstanding = inFlight.toTypedArray()
+        if (outstanding.isNotEmpty()) {
+            CompletableFuture.allOf(*outstanding).join()
+        }
+    }
+}
+
 // Bounded chunk-reclamation for sustained Orion runs. See c1gc/README.md for the pitch.
 class C1GC(
     private val mc: Mc,
@@ -58,11 +111,13 @@ class C1GC(
     // v5.5: reclaim nothing until the old gen's post-collection live set exceeds this fraction
     // of its max; 0 reclaims from the first chunk (v5.4's behavior).
     private val pressure: Double = 0.0,
+    maxPendingWrites: Int = MAX_PENDING_WRITES,
 ) {
     companion object {
         const val RETAIN_RADIUS = 12
         const val RING_CAPACITY = 512
         const val MAX_IO_WORKERS = 4
+        const val MAX_PENDING_WRITES = 512
         // #69's JFR profile: runDistanceManagerUpdates()'s graph settle (DynamicGraphMinFixedPoint)
         // was ~40% of total CPU time called once per chunk. Removing tickets in batches before
         // settling once amortizes that cost across BATCH_SIZE chunks instead of paying it per chunk.
@@ -97,7 +152,7 @@ class C1GC(
     private val detached = AtomicInteger(0)
     private val persisted = AtomicInteger(0)
     private val ioThreadNum = AtomicInteger(0)
-    private val pendingWrites = Collections.synchronizedList(mutableListOf<CompletableFuture<*>>())
+    private val writeGate = PendingWriteGate(maxPendingWrites)
 
     private val chunkMap = mc.field(chunkSource.javaClass, "chunkMap", chunkSource)!!
     private val ticketStorage = mc.field(chunkMap.javaClass, "ticketStorage", chunkMap)!!
@@ -230,9 +285,8 @@ class C1GC(
         }
         settleBatch()
         ioPool.shutdown()
-        ioPool.awaitTermination(10, TimeUnit.MINUTES)
-        val outstanding = synchronized(pendingWrites) { pendingWrites.toTypedArray() }
-        CompletableFuture.allOf(*outstanding).get(5, TimeUnit.MINUTES)
+        while (!ioPool.awaitTermination(1, TimeUnit.MINUTES)) { /* wait for IO workers to drain */ }
+        writeGate.awaitAll()
     }
 
     // tryMarkSaved()'s dirty flag tracks incremental re-saves on a ticking server; this
@@ -290,17 +344,20 @@ class C1GC(
         lifecycle.advance(packed, ChunkLifecycle.DETACHED)
 
         ioPool.execute {
-            val tag = writeRecord.invoke(record)
-            val future = writeToRegionFile.invoke(chunkMap, pos, tag) as CompletableFuture<*>
-            pendingWrites.add(future)
-            future.whenComplete { _, err ->
-                if (err != null) {
-                    System.err.println("[C1GC] persist failed for $pos: $err")
-                } else {
-                    persisted.incrementAndGet()
-                    lifecycle.advance(packed, ChunkLifecycle.PERSISTED)
-                }
-            }
+            writeGate.submit(
+                write = {
+                    val tag = writeRecord.invoke(record)
+                    writeToRegionFile.invoke(chunkMap, pos, tag) as CompletableFuture<*>
+                },
+                onComplete = { err ->
+                    if (err != null) {
+                        System.err.println("[C1GC] persist failed for $pos: $err")
+                    } else {
+                        persisted.incrementAndGet()
+                        lifecycle.advance(packed, ChunkLifecycle.PERSISTED)
+                    }
+                },
+            )
         }
     }
 
@@ -312,6 +369,8 @@ class C1GC(
             "ioPoolSize=${ioPool.poolSize} ioPoolActive=${ioPool.activeCount} " +
             "pressure=$pressure armed=$armed armedAtCompletion=$armedAtCompletion unreclaimed=${backlog.size + ring.occupancy()} " +
             "oldGen=${oldGenPool?.name} peakOldGenUsedMb=${peakOldGenUsed shr 20} " +
+            "inFlightWrites=${writeGate.activeCount()} peakPendingWrites=${writeGate.peakCount()} " +
+            "writeThrottled=${writeGate.throttledCount()} maxPendingWrites=${writeGate.limit} " +
             "lifecycleCounts=$counts"
     }
 }

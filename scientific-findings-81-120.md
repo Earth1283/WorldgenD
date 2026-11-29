@@ -791,6 +791,44 @@ python3 findings/analyze_mc263_profile.py
 
 ---
 
+## 89. Why 65,536-chunk runs could spend ~5 minutes stuck in "saving": vanilla's default sync-chunk-writes=true (O_DSYNC) plus unbounded IOWorker queuing
+
+**Short answer.** On an external 65,536-chunk `orion5.9` (`26.3`) run, generation itself finished in roughly 10 minutes while `orion_result.txt` reported `totalMs=926158` (15.44 minutes). The extra ~5 minutes did not happen in `saveAllChunks`; it happened inside `c1gc.flush()` (which is timed inside `totalMs` before `saveWorldIfRequested()` runs). Vanilla's `server.properties` defaults `sync-chunk-writes=true`, causing every `.mca` region file to open with `StandardOpenOption.DSYNC`. Each persisted chunk pays two serialized `DSYNC` writes on vanilla's single `IO-Worker` thread (~125k+ flushes across 62,464 persisted chunks), compounded by late C1GC arming (`armedAtCompletion=29440`) and unbounded `IOWorker` queuing. This also corrects #71's inference that no fsyncs occurred during C1GC runs.
+
+### Evidence from the external `orion_result.txt`
+
+The external run reported:
+- `scheduler=orion5.9 ok=65536 failed=0 totalMs=926158`
+- `MSPC (ms/chunk, n=65536): min=13.42 p1=134.33 p25=210.01 p50=255.01 p75=325.32 p99=975.89 max=15419.30`
+- `backgroundPool parallelism=7 poolSize=0`
+- `c1gc quarantined=62464 collectible=62464 detached=62464 persisted=62464 ringOccupancy=0 ioQueueOccupancy=0 ioPoolSize=0 ioPoolActive=0 pressure=0.3 armed=true armedAtCompletion=29440 unreclaimed=0 oldGen=PS Old Gen peakOldGenUsedMb=3323 lifecycleCounts={PERSISTED=62464}`
+- `regionFileVersion id=4`
+
+Three signals pin the ~5-minute stall to `c1gc.flush()`:
+1. **MSPC vs. `totalMs`:** With `maxInFlight=32` and `MSPC p50=255.01 ms` / `p75=325.32 ms`, `orion.fill()` completed in ~10 minutes, leaving ~5 minutes unaccounted for before `totalMs` was recorded immediately after `c1gc?.flush()` in `HeadlessWorldgen.kt`.
+2. **`backgroundPool poolSize=0`:** In the local Linux 65,536-chunk `26.3` run (`findings/profile_263_runs/ab_t16_mc263_r1/orion_result.txt`, `totalMs=273802`), `backgroundPool` still had `poolSize=9` when `orion_result.txt` was written because `c1gc.flush()` finished quickly. A `poolSize=0` reading means every `ForkJoinPool` worker sat completely idle past its 60 s keep-alive timeout while the main thread remained blocked inside `c1gc.flush()`.
+3. **Near-timeout:** `C1GC.flush()` previously ended with `CompletableFuture.allOf(*outstanding).get(5, TimeUnit.MINUTES)` (after `ioPool.awaitTermination(10, TimeUnit.MINUTES)`). Had the flush tail been a few seconds longer, the run would have failed with a `TimeoutException`.
+
+### Bytecode-verified mechanism (`mojang-26-3-server.jar`) and correction to #71
+
+1. **`sync-chunk-writes=true` was silently active.** `HeadlessWorldgen.kt` wrote `server.properties` with only `level-seed` and `generate-structures`. Inspection of `mojang-26-3-server.jar` confirms `DedicatedServerProperties` defaults `sync-chunk-writes` to `true` (`iconst_1`), which flows through `DedicatedServer.forceSynchronousWrites()` -> `ServerLevel` -> `ChunkMap` / `PoiManager` / `EntityStorage` -> `RegionFileStorage` -> `RegionFile`, opening every `.mca` file with `StandardOpenOption.CREATE`, `READ`, `WRITE`, and `DSYNC`.
+2. **Two `DSYNC` writes per chunk on a single thread.** `RegionFile.write(ChunkPos, ByteBuffer)` performs two `FileChannel.write` calls per chunk -- the chunk payload sector(s) followed by the 8 KiB `writeHeader()` at offset 0 -- plus `Files.deleteIfExists(externalChunkPath)`, all serialized on vanilla's single `IO-Worker` thread.
+3. **Correction to #71.** Finding #71 concluded that no fsyncs occurred because JFR showed zero `jdk.FileForce` events (`O_DSYNC` blocks inside `pwrite64` / `WriteFile`, which JFR attributes to `jdk.FileWrite`, not `jdk.FileForce`). Re-reading #71's own `findings/c1gc71_diskstats.csv` confirms heavy per-write synchronous I/O: **353,829 discrete disk writes** (`6.1 KB` average, `2.16 GB` written for an `890 MB` world, `93.5 s` of `write_ticks`), with 8 KiB writes stalling up to `3.49 s`. On Linux NVMe (`~0.26 ms` average write), that I/O mostly hid behind generation; on storage where `DSYNC` / `FILE_FLAG_WRITE_THROUGH` costs ~3-5 ms per flush, 125k+ serialized flushes exceed 10 minutes.
+4. **Late arming + unbounded `IOWorker` queue.** C1GC did not arm until `armedAtCompletion=29440` (~45% into the run), leaving `IO-Worker` idle for the first ~4.5 minutes. Once armed, `C1GC.detachOne()` dispatched async `ChunkMap.write()` calls into `IOWorker`'s unbounded `pendingWrites` map without backpressure, so `ioPool`'s `ArrayBlockingQueue(512)` and `CallerRunsPolicy` never throttled `CompoundTag` encoding and `C1GC.pendingWrites` retained every `CompletableFuture` until `flush()`.
+
+### Fixes implemented
+
+1. **Default `sync-chunk-writes=false` (`HeadlessWorldgen.kt`):** Writes `sync-chunk-writes=$syncChunkWrites` into `server.properties`, defaulting `-Dworldgen.syncChunkWrites` to `false` and recording `syncChunkWrites=<bool>` on the `regionFileVersion` result line. End-of-run durability when `-Dsaveworld=true` is preserved by vanilla: `ChunkMap.saveAllChunks(true)` calls `synchronize(true).join()` -> `RegionFile.flush()` (`FileChannel.force(true)` once per open `.mca`), and `RegionFile.close()` calls `padToFullSector()` + `force(true)` on LRU eviction.
+2. **Unbounded `C1GC.flush()` + split `fillMs`/`flushMs` (`C1GC.kt`, `HeadlessWorldgen.kt`):** Replaced the hardcoded 10-minute / 5-minute flush timeouts in `C1GC.flush()` with `while (!ioPool.awaitTermination(1, TimeUnit.MINUTES))` followed by `writeGate.awaitAll()`. Line 1 of `orion_result.txt` now reports `fillMs=<ms> flushMs=<ms>` alongside `totalMs=<ms>` (preserving the `scheduler=... ok=... failed=... totalMs=...` prefix for existing parsers).
+3. **Bounded pending writes (`PendingWriteGate` in `C1GC.kt`):** Added a `Semaphore`-backed gate (`-Dorion.c1gc.maxPendingWrites`, default `512`) acquired before `SerializableChunkData.write()` encodes a `CompoundTag`, removing each `CompletableFuture` from the in-flight set on `whenComplete` instead of retaining all futures until `flush()`. `C1GC.report()` now logs `inFlightWrites`, `peakPendingWrites`, `writeThrottled`, and `maxPendingWrites`. C1GC disk persistence remains active under `-Dsaveworld=false` so benchmark runs retain identical serialization and I/O work.
+
+### Still open
+
+- Re-run a 65,536-chunk `orion5.9` benchmark on the affected external hardware and run a local `/proc/diskstats` A/B (`-Dworldgen.syncChunkWrites=true` vs `false`) to quantify the `flushMs` and write-amplification reduction directly.
+- Verify whether `-Dsaveworld=true` runs should also synchronize `PoiManager` explicitly before `Runtime.getRuntime().halt()` (`SectionStorage.flushAll()` queues dirty POI entries onto `PoiManager`'s `IOWorker` without calling `synchronize(true)`).
+
+---
+
 ## Open questions / where you pick this up
 
 The list from [`scientific-findings-41-80.md`](scientific-findings-41-80.md#open-questions--where-you-pick-this-up) still applies. New since #81:
@@ -819,3 +857,4 @@ The list from [`scientific-findings-41-80.md`](scientific-findings-41-80.md#open
   v5.9 (10.1% faster than 26.3 core `orion5` at tile 5).**
 - **#88 confirms and explains the 26.3 speedup in same-session interleaved runs (-10.4% wall / -10.7% worker CPU at 6,400 chunks; -10.7% wall / -11.5% worker CPU at 65,536 chunks):**
   Mojang's `DensityFunctionCompiler`, volume-batched `float` `PerlinNoise.addToVolume`, volume-batched `MultiNoiseBiomeSource`, pure-bitmask `WorldCarver`, and fused `TERRAIN` status explain the ~11% worker CPU drop (`-222 s` at Tile 16). Still open: prototyping 26.3-specific optimizations (`GradientNoise.permute`, `MaterialSystem`/`OreVeinRule` buffer pooling + Y-range dispatch, non-reflective `MutableDoubleScratch`, hoisted `doFill` section lookup, `CarvingMask` raw `long[]`) and multi-seed / multi-dimension / 262,144-chunk validation.
+- **#89 isolates why 65,536-chunk runs could spend ~5 minutes in `c1gc.flush()`:** vanilla's default `sync-chunk-writes=true` (`DSYNC`) plus unbounded `IOWorker` queuing (and corrects #71's no-fsync conclusion). `HeadlessWorldgen.kt` now defaults `sync-chunk-writes=false`, removes the hardcoded flush timeouts, splits `fillMs`/`flushMs` in `orion_result.txt`, and gates in-flight writes via `PendingWriteGate`. Still open: measuring the `flushMs` and `/proc/diskstats` delta in an A/B run and checking whether `PoiManager` needs an explicit `synchronize(true)` under `-Dsaveworld=true`.
