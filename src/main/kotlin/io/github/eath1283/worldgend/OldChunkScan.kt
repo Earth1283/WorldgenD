@@ -13,7 +13,7 @@ import java.util.function.Supplier
 // vanilla's scan run.
 object OldChunkScan {
     @JvmField val enabled =
-        System.getProperty("orion.oldChunkScan", if (System.getProperty("scheduler") == "orion5.9") "skipEmpty" else "vanilla") == "skipEmpty"
+        System.getProperty("orion.oldChunkScan", if (Orion5Profile.current.v59) "skipEmpty" else "vanilla") == "skipEmpty"
     @Volatile @JvmField var patched = false
     private val skipped = LongAdder()
     private val scanned = LongAdder()

@@ -35,7 +35,7 @@ public final class Wrap {
     static final Pattern RESULT = Pattern.compile("ok=(\\d+) failed=(\\d+) totalMs=(\\d+)");
     static final String USAGE = String.join("\n",
         "usage: java -jar worldgend-wrap.jar [options]",
-        "  --preset " + Main.ORION_BENCHMARK + "  use the Minecraft 26.3 Orion 5.9 benchmark settings",
+        "  --preset " + Main.PRESETS + "  benchmark Minecraft 26.3 with Orion 5.9 or 5.10",
         "  --seed N|random  --size N  --heap auto|N[g]  --gc parallel|g1|zgc  --pretouch|--no-pretouch",
         "  --scheduler " + String.join("|", Main.SCHEDULERS),
         "  --workers auto|N  --save|--no-save  --verbose|--no-verbose  --mc-version X  --home DIR",
@@ -167,10 +167,11 @@ public final class Wrap {
         Map<String, Object> apply(Map<String, Object> settings) {
             Map<String, Object> changed = new LinkedHashMap<>();
             if (settings.containsKey("preset")) {
-                if (!Main.ORION_BENCHMARK.equals(settings.get("preset"))) {
-                    throw new WrapError("preset: available preset is " + Main.ORION_BENCHMARK);
+                String preset = String.valueOf(settings.get("preset"));
+                if (!Main.ORION_BENCHMARKS.containsKey(preset)) {
+                    throw new WrapError("preset: available presets are " + Main.PRESETS);
                 }
-                Main.benchmarkSettings().forEach((key, value) -> changed.put(key, values.get(set(key, value))));
+                Main.benchmarkSettings(preset).forEach((key, value) -> changed.put(key, values.get(set(key, value))));
                 changed.put("jvm_args", values.get(set("jvm_args", Main.ORION_BENCHMARK_JVM_ARGS)));
             }
             for (Map.Entry<String, Object> entry : settings.entrySet()) {

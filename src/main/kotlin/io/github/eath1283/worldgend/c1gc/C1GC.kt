@@ -7,12 +7,14 @@ import java.lang.management.ManagementFactory
 import java.lang.management.MemoryPoolMXBean
 import java.lang.management.MemoryType
 import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.BlockingQueue
 import java.util.concurrent.CompletableFuture
-import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.RejectedExecutionHandler
 import java.util.concurrent.Semaphore
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 
 // Same x-frontier bound as ChunkEvictor.kt, kept as its own copy since this ring feeds the
 // COLLECTIBLE proof rather than a direct evict.
@@ -47,6 +49,53 @@ private class FrontierRing(private val capacity: Int) {
     fun occupancy() = size
 }
 
+// Only the poller submits snapshots during fill. It must keep servicing chunk requests
+// even if a vanilla save on the I/O lane needs a worldgen worker to finish its encoding.
+internal class SnapshotHandoff(private val batchSize: Int) : RejectedExecutionHandler {
+    private val deferred = ArrayDeque<Runnable>()
+    private var flushing = false
+    @Volatile var paused = false
+        private set
+    var peak = 0
+        private set
+    var deferrals = 0
+        private set
+
+    override fun rejectedExecution(task: Runnable, executor: ThreadPoolExecutor) {
+        check(!executor.isShutdown)
+        if (flushing) {
+            executor.queue.put(task)
+            return
+        }
+        check(deferred.size < batchSize) { "More than one batch of snapshots deferred" }
+        deferred.addLast(task)
+        paused = true
+        deferrals++
+        peak = maxOf(peak, deferred.size)
+    }
+
+    // Rejection implies all workers were started. At least the core worker stays alive.
+    fun resume(queue: BlockingQueue<Runnable>): Boolean {
+        if (!paused) return true
+        while (deferred.isNotEmpty()) {
+            if (!queue.offer(deferred.first())) return false
+            deferred.removeFirst()
+        }
+        paused = false
+        return true
+    }
+
+    // Called after the submitter and poller have joined. The final drain can block.
+    fun beginFlush(queue: BlockingQueue<Runnable>) {
+        flushing = true
+        while (deferred.isNotEmpty()) {
+            queue.put(deferred.first())
+            deferred.removeFirst()
+        }
+        paused = false
+    }
+}
+
 // Bounds pending IOWorker writes so a slow disk backpressures serialization instead of piling up tags in heap.
 internal class PendingWriteGate(val limit: Int) {
     init {
@@ -54,10 +103,10 @@ internal class PendingWriteGate(val limit: Int) {
     }
 
     private val permits = Semaphore(limit)
-    private val inFlight = ConcurrentHashMap.newKeySet<CompletableFuture<*>>()
     private val active = AtomicInteger(0)
     private val peak = AtomicInteger(0)
     private val throttled = AtomicInteger(0)
+    private val callbackFailure = AtomicReference<Throwable>()
 
     fun activeCount() = active.get()
     fun peakCount() = peak.get()
@@ -70,32 +119,34 @@ internal class PendingWriteGate(val limit: Int) {
         }
         val cur = active.incrementAndGet()
         peak.accumulateAndGet(cur, Math::max)
-        var tracked = false
-        try {
-            val future = write()
-            // Register before attaching whenComplete so already-completed futures still clean up.
-            inFlight.add(future)
-            tracked = true
-            future.whenComplete { _, err ->
-                inFlight.remove(future)
-                active.decrementAndGet()
-                permits.release()
-                onComplete(err)
-            }
+        val future = try {
+            write()
         } catch (t: Throwable) {
-            if (!tracked) {
-                active.decrementAndGet()
-                permits.release()
-            }
+            release()
             throw t
+        }
+        future.whenComplete { _, err ->
+            try {
+                onComplete(err)
+            } catch (failure: Throwable) {
+                // whenComplete would otherwise capture this only in its discarded return value.
+                callbackFailure.compareAndSet(null, failure)
+            } finally {
+                release()
+            }
         }
     }
 
+    private fun release() {
+        active.decrementAndGet()
+        permits.release()
+    }
+
+    // Producers have stopped. A completed future alone says nothing about its callback.
     fun awaitAll() {
-        val outstanding = inFlight.toTypedArray()
-        if (outstanding.isNotEmpty()) {
-            CompletableFuture.allOf(*outstanding).join()
-        }
+        permits.acquireUninterruptibly(limit)
+        permits.release(limit)
+        callbackFailure.get()?.let { throw IllegalStateException("C1GC write callback failed", it) }
     }
 }
 
@@ -106,10 +157,9 @@ class C1GC(
     private val minX: Int,
     private val maxX: Int,
     private val zPerX: Int,
-    ringCapacity: Int = RING_CAPACITY,
+    private val ringCapacity: Int = RING_CAPACITY,
     maxIoWorkers: Int = MAX_IO_WORKERS,
-    // v5.5: reclaim nothing until the old gen's post-collection live set exceeds this fraction
-    // of its max; 0 reclaims from the first chunk (v5.4's behavior).
+    // A positive pressure waits for this fraction of current old-gen occupancy.
     private val pressure: Double = 0.0,
     maxPendingWrites: Int = MAX_PENDING_WRITES,
 ) {
@@ -141,7 +191,8 @@ class C1GC(
     private val ring = FrontierRing(ringCapacity)
     private val pendingBatch = mutableListOf<Pending>()
     private val backlog = ArrayDeque<Long>()
-    private val oldGenPool = if (pressure > 0.0) oldGen() else null
+    private val oldGenPool = oldGen()
+    private var peakBacklog = 0
     @Volatile private var armed = pressure <= 0.0
     private var armedAtCompletion = if (armed) 0 else -1
     private var completions = 0
@@ -208,13 +259,13 @@ class C1GC(
     // inherited from SimpleRegionStorage; getMethod (unlike getDeclaredMethod) finds it anyway
     private val writeToRegionFile = mc.publicMethod(chunkMap.javaClass, "write", cChunkPos, cCompoundTag)
 
-    // grows past 1 worker only once the queue is full; CallerRunsPolicy blocks the producer
-    // once maxIoWorkers is also saturated, instead of growing the backlog unbounded.
+    // Once the pool and queue fill, defer at most one batch and throttle new admissions.
+    private val handoff = SnapshotHandoff(BATCH_SIZE)
     private val ioQueue = ArrayBlockingQueue<Runnable>(ringCapacity)
     private val ioPool = ThreadPoolExecutor(
         1, maxIoWorkers, 30, TimeUnit.SECONDS, ioQueue,
         { r -> Thread(r, "c1gc-io-${ioThreadNum.incrementAndGet()}").apply { isDaemon = true } },
-        ThreadPoolExecutor.CallerRunsPolicy(),
+        handoff,
     )
 
     private fun pack(cx: Int, cz: Int) = (cx.toLong() shl 32) or (cz.toLong() and 0xFFFFFFFFL)
@@ -240,7 +291,8 @@ class C1GC(
             it.remove()
         }
 
-        if (!armed && ++completions % PRESSURE_CHECK_EVERY == 0) checkPressure()
+        peakBacklog = maxOf(peakBacklog, backlog.size)
+        if (++completions % PRESSURE_CHECK_EVERY == 0) checkPressure()
     }
 
     @Synchronized
@@ -254,22 +306,27 @@ class C1GC(
     // worker), so reclamation runs here instead: on the poll thread, between pollTask calls, where
     // nothing vanilla is mid-update. Returns whether it did any work.
     fun drain(): Boolean {
-        if (!armed) return false
+        if (!armed || !handoff.resume(ioQueue)) return false
         val items = takeBacklog(DRAIN_PER_CALL)
         for (p in items) quarantineOne(unpackX(p), unpackZ(p))
         return items.isNotEmpty()
     }
+
+    fun pauseAdmission() = handoff.paused
 
     // Current occupancy, not collectionUsage: ParallelGC only refreshes the latter after a full GC,
     // which first happens once the old gen is already full (#70's 65,536-chunk run armed at 10.6GB
     // live and spent 698s in full GCs). Promoted garbage can arm it early; that only costs v5.4's
     // always-on behavior, never an unbounded heap.
     private fun checkPressure() {
-        val pool = oldGenPool ?: run { arm(); return }
+        val pool = oldGenPool ?: run {
+            if (!armed) arm()
+            return
+        }
         val usage = pool.usage
         peakOldGenUsed = maxOf(peakOldGenUsed, usage.used)
         val max = usage.max.takeIf { it > 0 } ?: Runtime.getRuntime().maxMemory()
-        if (usage.used > pressure * max) arm()
+        if (!armed && usage.used > pressure * max) arm()
     }
 
     private fun arm() {
@@ -279,6 +336,7 @@ class C1GC(
 
     // Only after fill() has stopped the poll thread, so this is the sole main-thread caller.
     fun flush() {
+        handoff.beginFlush(ioQueue)
         if (armed) {
             for (p in takeBacklog(Int.MAX_VALUE)) quarantineOne(unpackX(p), unpackZ(p))
             for (p in ring.drainAll()) quarantineOne(unpackX(p), unpackZ(p))
@@ -287,6 +345,9 @@ class C1GC(
         ioPool.shutdown()
         while (!ioPool.awaitTermination(1, TimeUnit.MINUTES)) { /* wait for IO workers to drain */ }
         writeGate.awaitAll()
+        check(persisted.get() == detached.get()) {
+            "C1GC persisted ${persisted.get()} of ${detached.get()} detached chunks"
+        }
     }
 
     // tryMarkSaved()'s dirty flag tracks incremental re-saves on a ticking server; this
@@ -350,12 +411,9 @@ class C1GC(
                     writeToRegionFile.invoke(chunkMap, pos, tag) as CompletableFuture<*>
                 },
                 onComplete = { err ->
-                    if (err != null) {
-                        System.err.println("[C1GC] persist failed for $pos: $err")
-                    } else {
-                        persisted.incrementAndGet()
-                        lifecycle.advance(packed, ChunkLifecycle.PERSISTED)
-                    }
+                    if (err != null) throw IllegalStateException("C1GC persist failed for $pos", err)
+                    lifecycle.advance(packed, ChunkLifecycle.PERSISTED)
+                    persisted.incrementAndGet()
                 },
             )
         }
@@ -366,9 +424,11 @@ class C1GC(
         return "quarantined=${quarantined.get()} collectible=${collectible.get()} " +
             "detached=${detached.get()} persisted=${persisted.get()} " +
             "ringOccupancy=${ring.occupancy()} ioQueueOccupancy=${ioQueue.size} " +
+            "ringCapacity=$ringCapacity maxIoWorkers=${ioPool.maximumPoolSize} " +
             "ioPoolSize=${ioPool.poolSize} ioPoolActive=${ioPool.activeCount} " +
+            "deferredSnapshots=${handoff.deferrals} peakDeferredSnapshots=${handoff.peak} " +
             "pressure=$pressure armed=$armed armedAtCompletion=$armedAtCompletion unreclaimed=${backlog.size + ring.occupancy()} " +
-            "oldGen=${oldGenPool?.name} peakOldGenUsedMb=${peakOldGenUsed shr 20} " +
+            "peakBacklog=$peakBacklog oldGen=${oldGenPool?.name} peakOldGenUsedMb=${peakOldGenUsed shr 20} " +
             "inFlightWrites=${writeGate.activeCount()} peakPendingWrites=${writeGate.peakCount()} " +
             "writeThrottled=${writeGate.throttledCount()} maxPendingWrites=${writeGate.limit} " +
             "lifecycleCounts=$counts"

@@ -14,35 +14,47 @@ java -jar worldgend-wrap.jar run size=64                # the quick-launch comma
 
 Build: `./build.sh` (JDK 25; compiles and packages the current engine and launcher sources).
 
-For the 65,536-chunk run on Minecraft 26.3 with Orion 5.9:
+After rebuilding, generate 65,536 chunks on Minecraft 26.3 with Orion 5.10.
 
 ```bash
-java -jar worldgend-wrap.jar --mc-version 26.3 --scheduler orion5.9 --size 256 --seed 69 --save
+java -jar worldgend-wrap.jar --mc-version 26.3 --scheduler orion5.10 --size 256 --seed 69 --save
 ```
 
 `--size` sets the number of chunks per side. Use `--size 16` for a 256-chunk smoke run or
 `--no-save` to benchmark generation without exporting a world. The launcher downloads Mojang's
 server JAR for the selected version on first use and saves exported worlds under `worldgend-data/worlds/`.
-The interactive equivalent is `run version=26.3 scheduler=orion5.9 size=256 seed=69`.
+The interactive equivalent is `run version=26.3 scheduler=orion5.10 size=256 seed=69`.
 
-## Orion benchmark preset
+## Orion benchmark presets
 
-`--preset orion59-65k` selects the Minecraft 26.3 / Orion 5.9 baseline in
-[run_mc263_profile.py](../findings/run_mc263_profile.py): 65,536 chunks (tile 16), seed 69,
-7 workers, 32 chunks in flight, a pre-touched 16 GiB heap, Parallel GC, and no final world save.
-The worker writes `gc.log` and the wrapper reports generation CPS and eMSPC. The bundled agent
-applies the benchmark's three required Orion patches.
+Use `orion59-65k` and `orion510-65k` to compare the two engines on Minecraft 26.3.
+Both use 65,536 chunks (tile 16), seed 69, seven workers, 32 chunks in flight,
+a pretouched 16 GiB heap, ParallelGC and no final world save. The bundled agent enables
+the three Orion patches. The worker writes `gc.log` and the launcher reports both eMSPC
+and chunks per second.
 
-On the benchmark machine, launch with the same Corretto 25.0.4.1 runtime:
+To reduce request latency, add `--jvm-arg=-Dorion.maxinflight=24` or
+`--jvm-arg=-Dorion.maxinflight=16` to the preset. In the 5.10 direct
+comparisons, 24 reduced p99 latency by 14% for about 5% less throughput.
+16 reduced p99 by a third for about 8% less throughput (finding #97).
+
+With ParallelGC, Orion 5.10 uses `-XX:+UseCompactObjectHeaders` in the worker JVM.
+This reduced the number of bytes allocated during generation in finding #99. The
+pretouched heap still requires 16 GiB plus room for the rest of the process.
+Use `--jvm-arg=-XX:-UseCompactObjectHeaders` to turn it off or
+`--jvm-arg=-XX:+UseCompactObjectHeaders` to test the same layout on 5.9.
+
+With JDK 25 and enough free memory, run one at a time.
 
 ```bash
-/root/minecraft-server/runtime/java/bin/java -jar worldgend-wrap.jar --preset orion59-65k --format text
+java -jar worldgend-wrap.jar --preset orion59-65k --format text
+java -jar worldgend-wrap.jar --preset orion510-65k --format text
 ```
 
-Launch with no flags and type `run preset=orion59-65k` at the `worldgend>` prompt. The same
-line works in `--session` and with piped stdin. Explicit settings on the same command override the
-preset. In a JSON session, use `set preset=orion59-65k` followed by `show` to inspect it, or pass
-`--preset orion59-65k --dump-config` to export the expanded settings as TOML.
+At the `worldgend>` prompt or in a session, enter `run preset=orion510-65k`.
+Explicit settings on the same command override the preset. Use `--preset orion510-65k
+--dump-config` to export the expanded settings as TOML. For fresh directories and
+alternating trials, use [the study runner](../findings/run_orion510.py).
 
 ## Settings
 

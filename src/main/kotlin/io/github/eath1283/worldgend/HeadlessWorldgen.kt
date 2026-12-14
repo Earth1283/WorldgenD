@@ -57,6 +57,7 @@ private fun generateWorld() {
     val pumpDebug = System.getProperty("pump.debug", "false").toBoolean()
 
     val schedulerMode = System.getProperty("scheduler", "mosaic")
+    val profile = Orion5Profile.current
     val saveWorld = System.getProperty("saveworld", "false").toBoolean()
     val reportProgress = System.getProperty("worldgen.progress", "false").toBoolean()
     val progressFile = System.getProperty("worldgen.progressfile")?.let { path ->
@@ -69,7 +70,7 @@ private fun generateWorld() {
         if (saveWorld) "World saving enabled: chunks will be flushed after generation timing completes."
         else "World saving disabled (default): benchmark behavior is unchanged."
     )
-    val orionMaxInFlight = System.getProperty("orion.maxinflight", if (schedulerMode == "orion5.9") "32" else if (schedulerMode == "orion5.6" || (schedulerMode == "orion5.7" || (schedulerMode == "orion5.8" || schedulerMode == "orion5.9"))) "16" else "64").toInt()
+    val orionMaxInFlight = System.getProperty("orion.maxinflight", profile.maxInFlight.toString()).toInt()
     val orionLockRadius = System.getProperty("orion.lockradius", Orion.DEPENDENCY_RADIUS.toString()).toInt()
     val orionTelemetry = System.getProperty("orion.telemetry", "false").toBoolean()
     val orionDispatchThreads = System.getProperty("orion.dispatchthreads", "1").toInt()
@@ -86,20 +87,21 @@ private fun generateWorld() {
     val hasLegacyDensity = hasClass(loader, "net.minecraft.world.level.levelgen.DensityFunction")
     val hasLegacyNoiseCell = hasClass(loader, "net.minecraft.world.level.levelgen.NoiseChunk\$NoiseInterpolator")
     val hasImprovedNoise = hasClass(loader, ImprovedNoisePatch.target)
-    if (hasLegacyDensity && (schedulerMode == "orion5.1" || schedulerMode == "orion5.2" || schedulerMode == "orion5.5" || schedulerMode == "orion5.6")) DensitySimdPatch.requireInstalled(loader)
-    if (hasLegacyNoiseCell && (schedulerMode == "orion5.7" || (schedulerMode == "orion5.8" || schedulerMode == "orion5.9"))) DensityCellPatch.requireInstalled(loader)
-    if (hasImprovedNoise && (schedulerMode == "orion5.2" || schedulerMode == "orion5.5" || schedulerMode == "orion5.6" || (schedulerMode == "orion5.7" || (schedulerMode == "orion5.8" || schedulerMode == "orion5.9")))) ImprovedNoisePatch.requireInstalled(loader)
-    if (schedulerMode == "orion5.3" || schedulerMode == "orion5.4" || schedulerMode == "orion5.5" || schedulerMode == "orion5.6" || (schedulerMode == "orion5.7" || (schedulerMode == "orion5.8" || schedulerMode == "orion5.9"))) {
+    if (hasLegacyDensity && profile.densitySimd) DensitySimdPatch.requireInstalled(loader)
+    if (hasLegacyNoiseCell && profile.noiseCell) DensityCellPatch.requireInstalled(loader)
+    if (hasImprovedNoise && profile.improvedNoise) ImprovedNoisePatch.requireInstalled(loader)
+    if (profile.allocations) {
         val allocationTargets = OrionPatchAgent.ALLOCATION_PATCH_TARGETS.filter { hasClass(loader, it) }.toSet()
         require(allocationTargets.isNotEmpty()) { "No allocation patch target classes found in server jar" }
         AllocationPatch.requireInstalled(loader, allocationTargets)
     }
-    if (schedulerMode == "orion5.5" || schedulerMode == "orion5.6" || (schedulerMode == "orion5.7" || (schedulerMode == "orion5.8" || schedulerMode == "orion5.9"))) RegionChunkMemo.requireInstalled(loader)
+    if (profile.regionMemo) RegionChunkMemo.requireInstalled(loader)
+    if (profile.v510) TerrainPatch.requireInstalled(loader)
     val mc = Mc(loader)
 
     mc.method(mc.c("net.minecraft.SharedConstants"), "tryDetectVersion").call(null)
     mc.method(mc.c("net.minecraft.server.Bootstrap"), "bootStrap").call(null)
-    if (schedulerMode == "orion5.5" || schedulerMode == "orion5.6" || (schedulerMode == "orion5.7" || (schedulerMode == "orion5.8" || schedulerMode == "orion5.9"))) {
+    if (profile.regionMemo) {
         // Vanilla's own region-file-compression=lz4 codec (RegionFileVersion id 4). Set before boot:
         // each RegionFile keeps the codec it was opened with, and spawn prep opens the first ones.
         mc.publicMethod(mc.c("net.minecraft.world.level.chunk.storage.RegionFileVersion"), "configure", String::class.java)
@@ -269,6 +271,8 @@ private fun generateWorld() {
     // the scarcity #50/#51/#54 pinned as the real ceiling.
     val generateStructures = System.getProperty("worldgen.generateStructures", "true").toBoolean()
     val syncChunkWrites = System.getProperty("worldgen.syncChunkWrites", "false").toBoolean()
+    val dimension = WorldgenDimension.selected()
+    if (profile.enabled && dimension == WorldgenDimension.NETHER) OrionPatchAgent.requireFortressPatch(loader)
     val worldSeed = System.getProperty("worldgen.seed", "69").toLong()
     println("World seed: $worldSeed")
     val propertiesFile = File(runDir, "server.properties")
@@ -411,8 +415,10 @@ private fun generateWorld() {
         println("Generation timing complete; saving world to ${File(runDir, "headless")} (blocking flush)...")
         val saveStart = System.nanoTime()
         saveAllChunks.call(dedicatedServer, false, true, false)
+        val poi = PoiWrites.synchronize(mc, dedicatedServer)
         val saveMs = (System.nanoTime() - saveStart) / 1_000_000
-        println("World save complete in ${saveMs}ms (excluded from generation timing).")
+        println("World save complete in ${saveMs}ms (excluded from generation timing). $poi")
+        System.getProperty("worldgen.savereport")?.let { File(it).writeText("saveMs=$saveMs $poi\n") }
     }
 
     // ServerLevel's constructor reads getPlayerList().getViewDistance(); normally
@@ -433,10 +439,11 @@ private fun generateWorld() {
     println("Constructed DedicatedServer without run()/initServer() — calling loadLevel() directly.")
     mc.method(cMinecraftServer, "loadLevel").call(dedicatedServer)
 
-    val overworld = mc.publicMethod(cMinecraftServer, "overworld").call(dedicatedServer)!!
+    val level = mc.publicMethod(cMinecraftServer, "getLevel", mc.c("net.minecraft.resources.ResourceKey"))
+        .call(dedicatedServer, dimension.key(mc)) ?: error("Missing level minecraft:${dimension.path}")
     val cServerLevel = mc.c("net.minecraft.server.level.ServerLevel")
     val cServerChunkCache = mc.c("net.minecraft.server.level.ServerChunkCache")
-    val chunkSource = mc.methodByReturn(cServerLevel, "getChunkSource", 0, cServerChunkCache).call(overworld)!!
+    val chunkSource = mc.methodByReturn(cServerLevel, "getChunkSource", 0, cServerChunkCache).call(level)!!
 
     val cChunkStatus = mc.c("net.minecraft.world.level.chunk.status.ChunkStatus")
     val fullStatus = mc.staticField(cChunkStatus, "FULL")
@@ -513,7 +520,7 @@ private fun generateWorld() {
         val holderOpt = mc.publicMethod(cRegistry, "get", cIdentifier).call(structureRegistry, identifierOf) as Optional<Any?>
         val holder = holderOpt.orElseThrow { IllegalStateException("no such structure: $structureLocationArg") }!!
         val cHolderSet = mc.c("net.minecraft.core.HolderSet")
-        val holderSet = mc.publicMethod(cHolderSet, "direct", java.util.List::class.java).call(null, java.util.List.of(holder))!!
+        val holderSet = mc.publicMethod(cHolderSet, "direct", List::class.java).call(null, listOf(holder))!!
 
         val cChunkGenerator = mc.c("net.minecraft.world.level.chunk.ChunkGenerator")
         val generator = mc.publicMethod(cServerChunkCache, "getGenerator").call(chunkSource)!!
@@ -528,7 +535,7 @@ private fun generateWorld() {
         )
         val searchRadiusChunks = System.getProperty("locate.radius", "100").toInt()
         val resultFile = File(serversDir.parentFile, "locate_result.txt")
-        val result = findNearestMapStructure.call(generator, overworld, holderSet, origin, searchRadiusChunks, false)
+        val result = findNearestMapStructure.call(generator, level, holderSet, origin, searchRadiusChunks, false)
         // File, not println: console output after Bootstrap.bootStrap() is unreliable here
         // (same symptom as #23's Gradle relay issue, root cause still not isolated).
         if (result == null) {
@@ -804,7 +811,7 @@ private fun generateWorld() {
         return
     }
 
-    if (schedulerMode == "orion5" || schedulerMode == "orion5.1" || schedulerMode == "orion5.2" || schedulerMode == "orion5.3" || schedulerMode == "orion5.4" || schedulerMode == "orion5.5" || schedulerMode == "orion5.6" || (schedulerMode == "orion5.7" || (schedulerMode == "orion5.8" || schedulerMode == "orion5.9"))) {
+    if (profile.enabled) {
         for (flag in listOf("orion.patchReentrancy", "orion.patchStructureGenState", "orion.patchParallelSteps")) {
             require(System.getProperty(flag) == "true") { "$schedulerMode requires -D$flag=true (see OrionPatchAgent)" }
         }
@@ -820,17 +827,13 @@ private fun generateWorld() {
         val lo = base + shift
         val hi = base + shift + mosaicSide - 1
         val target = (lo..hi).flatMap { cx -> (lo..hi).map { cz -> cx to cz } }
-        val usesC1gc = schedulerMode == "orion5.4" || schedulerMode == "orion5.5" || (schedulerMode == "orion5.6" || (schedulerMode == "orion5.7" || (schedulerMode == "orion5.8" || schedulerMode == "orion5.9")))
+        val usesC1gc = profile.c1gc
         val evictChunks = System.getProperty("orion.evictChunks") == "true" && !usesC1gc
         val c1gc = if (usesC1gc) C1GC(
             mc, chunkSource, lo, hi, mosaicSide,
             ringCapacity = Integer.getInteger("orion.c1gc.ringCapacity", C1GC.RING_CAPACITY),
             maxIoWorkers = Integer.getInteger("orion.c1gc.maxIoWorkers", C1GC.MAX_IO_WORKERS),
-            pressure = when (schedulerMode) {
-                "orion5.6", "orion5.7", "orion5.8", "orion5.9" -> System.getProperty("orion.c1gc.pressure", "0.3").toDouble()
-                "orion5.5" -> System.getProperty("orion.c1gc.pressure", "0.5").toDouble()
-                else -> 0.0
-            },
+            pressure = profile.pressure(target.size, TerrainPatch.supported(loader), dimension),
             maxPendingWrites = Integer.getInteger("orion.c1gc.maxPendingWrites", C1GC.MAX_PENDING_WRITES),
         ) else null
         val featureOrderMode = System.getProperty("orion.deterministicFeatures")
@@ -841,13 +844,25 @@ private fun generateWorld() {
         val evictor = if (evictChunks) ChunkEvictor(mc, chunkSource, lo, hi, mosaicSide) else null
         if (featureOrderMode != null) {
             val featuresStatus = mc.staticField(cChunkStatus, "FEATURES")
-            // Target chunks need LIGHT, which pulls FEATURES on their 1-ring; nothing further out runs it.
+            val boundary = if (OrionParallelSteps.orderBoundaryLight) {
+                val lightStatus = mc.staticField(cChunkStatus, "LIGHT")
+                OrionParallelSteps.LightBoundary(lo, hi) { x, z ->
+                    val future = getChunkFuture.invoke(chunkSource, x, z, lightStatus, true) as CompletableFuture<*>
+                    future.thenAccept { result ->
+                        check(result != null && mc.publicMethodCached(result.javaClass, "isSuccess").call(result) == true) {
+                            "Failed to light exterior chunk ($x, $z)"
+                        }
+                    }
+                }
+            } else null
+            // Every LIGHT step requires INITIALIZE_LIGHT in its one-chunk neighborhood.
+            val margin = if (boundary != null) 2 else 1
             val bounds = when (featureOrderMode) {
-                "region" -> intArrayOf(lo - 1, lo - 1, hi + 1, hi + 1)
+                "region" -> intArrayOf(lo - margin, lo - margin, hi + margin, hi + margin)
                 "closure" -> null
                 else -> error("orion.deterministicFeatures must be region or closure, got $featureOrderMode")
             }
-            OrionParallelSteps.orderFeatures(OrionParallelSteps.FeatureOrder(bounds) { x, z ->
+            OrionParallelSteps.orderFeatures(OrionParallelSteps.FeatureOrder(bounds, boundary) { x, z ->
                 getChunkFuture.invoke(chunkSource, x, z, featuresStatus, true) as CompletableFuture<*>
             })
             val progressFile = File(serversDir.parentFile, "orion_progress.txt")
@@ -862,7 +877,7 @@ private fun generateWorld() {
 
         // Vanilla only runs queued server tasks while a tick has time left. Nothing ticks here, so
         // each chunk's onStructureLoad and POI task (and the ProtoChunk it captures) stayed queued forever.
-        val drainServerTasks = System.getProperty("orion.serverTasks", if ((schedulerMode == "orion5.8" || schedulerMode == "orion5.9")) "drain" else "hold") == "drain"
+        val drainServerTasks = System.getProperty("orion.serverTasks", if (profile.drainServerTasks) "drain" else "hold") == "drain"
         if (drainServerTasks) {
             cMinecraftServer.getDeclaredField("nextTickTimeNanos").apply { isAccessible = true }.setLong(dedicatedServer, Long.MAX_VALUE)
         }
@@ -944,6 +959,11 @@ private fun generateWorld() {
             return out.toString()
         }
         val resultFile = File(serversDir.parentFile, "orion_result.txt")
+        val lightAllocation = profile.v59 && java.lang.Boolean.getBoolean("orion.lightAllocation")
+        if (lightAllocation) LightAllocationPatch.start(loader)
+        val histogramPath = System.getProperty("orion.liveHistogram")
+        val workerStats = if (lightAllocation || histogramPath != null || java.lang.Boolean.getBoolean("orion.workerStats"))
+            WorkerStats() else null
         resultFile.writeText("$schedulerMode fill() starting, target=${target.size}\n${poolReport()}\n")
         val overallStart = System.nanoTime()
         val result = try {
@@ -960,6 +980,7 @@ private fun generateWorld() {
                     if (progressFile != null) synchronized(progressFile) { progressFile.appendText("$progress\n") }
                 },
                 onPoll = { c1gc?.drain() ?: false },
+                pauseAdmission = { c1gc?.pauseAdmission() ?: false },
                 onStall = { cx, cz, ageMs -> stallFile.appendText(describeStall(cx, cz, ageMs)) },
             )
         } catch (t: Throwable) {
@@ -976,8 +997,11 @@ private fun generateWorld() {
         resultFile.writeText(
             "scheduler=$schedulerMode ok=${result.ok} failed=${result.failed} totalMs=$totalMs fillMs=$fillMs flushMs=$flushMs\n${mspcSummary(orion.chunkMspc)}\n" +
                 "parallelSteps ${OrionParallelSteps.report()}\n${poolReport()}\n" +
-                (if (schedulerMode == "orion5.1" || schedulerMode == "orion5.2" || schedulerMode == "orion5.5" || schedulerMode == "orion5.6" || (schedulerMode == "orion5.7" || (schedulerMode == "orion5.8" || schedulerMode == "orion5.9"))) "densitySimd ${DensityBatch.report()}\n" else "") +
-                (if (schedulerMode == "orion5.3" || schedulerMode == "orion5.4" || schedulerMode == "orion5.5" || schedulerMode == "orion5.6" || (schedulerMode == "orion5.7" || (schedulerMode == "orion5.8" || schedulerMode == "orion5.9")))
+                (workerStats?.report() ?: "") +
+                (if (lightAllocation) LightAllocationPatch.report() else "") +
+                "worldgen dimension=minecraft:${dimension.path} seed=$worldSeed maxInFlight=$orionMaxInFlight\n" +
+                (if (profile.densitySimd || profile.noiseCell) "densitySimd ${DensityBatch.report()}\n" else "") +
+                (if (profile.allocations)
                     "ap2ScratchMaxDepth ${Ap2Scratch.maxDepthSeen()}\nallocationPatch ${AllocationPatch.report()}\n" else "") +
                 (if (evictor != null) {
                     "chunkEvictor ${evictor.report()}\n" +
@@ -985,19 +1009,21 @@ private fun generateWorld() {
                         "chunkEvictorRetainerPath ${evictor.findFirstRetainerPath()}\n"
                 } else "") +
                 (if (c1gc != null) "c1gc ${c1gc.report()}\n" else "") +
-                (if (schedulerMode == "orion5.9" || System.getProperty("orion.stage.surfaceColumn") != null) "stagePatch ${StagePatch.report()}\n" else "") +
+                (if (profile.v59 || System.getProperty("orion.stage.surfaceColumn") != null) "stagePatch ${StagePatch.report()}\n" else "") +
+                (if (profile.v510) "terrainPatch ${TerrainPatch.report(loader)}\n" else "") +
                 (if (OrionPatchAgent.resortAllLevels) "dispatcherResort allLevels patched=${OrionPatchAgent.resortPatched} rescued=${OrionPatchAgent.strandedRescued.sum()} staleSubmits=${OrionPatchAgent.staleSubmits.sum()}\n" else "") +
                 (if (OldChunkScan.enabled) "oldChunkScan ${OldChunkScan.report()}\n" else "") +
                 (if (OrionParallelSteps.parallelStructureStarts) "templatePalette patched=${OrionPatchAgent.templatePalettePatched}\n" else "") +
                 "stalls count=${orion.stalls.get()}\n" +
                 "serverTasks mode=${if (drainServerTasks) "drain" else "hold"} pending=$pendingAfterFill\n" +
-                (if ((schedulerMode == "orion5.7" || (schedulerMode == "orion5.8" || schedulerMode == "orion5.9")))
+                (if (profile.noiseCell)
                     "noiseCell ${if (hasLegacyNoiseCell) DensityCellPatch.report() else "not_applicable"}\n" else "") +
                 (if (LightSwapPatch.enabled) "lightSwap ${LightSwapPatch.report()}\n" else "") +
                 (if (OrionTrace.enabled) "${OrionTrace.summary}\n" else "") +
-                (if (schedulerMode == "orion5.5" || schedulerMode == "orion5.6" || (schedulerMode == "orion5.7" || (schedulerMode == "orion5.8" || schedulerMode == "orion5.9"))) "regionFileVersion ${regionFileVersionReport(mc)} syncChunkWrites=$syncChunkWrites\n" else "")
+                (if (profile.regionMemo) "regionFileVersion ${regionFileVersionReport(mc)} syncChunkWrites=$syncChunkWrites\n" else "")
         )
         println("Done: ${result.ok} chunks generated, ${result.failed} failed in ${totalMs}ms (fill=${fillMs}ms, flush=${flushMs}ms).")
+        if (histogramPath != null) checkNotNull(workerStats).histogram(histogramPath, dedicatedServer)
         saveWorldIfRequested()
         return
     }

@@ -23,7 +23,7 @@ How a WorldgenD run is put together, and what has bitten people before. For the 
 | `mosaic` | Fixed 16-modulus phases; independence by construction (#7-#8) |
 | `orion` .. `orion3` (`Orion*.kt`) | Dispatch a chunk when `isSafe()` says no in-flight chunk is within the dependency radius; v2.1+ narrow candidates with `PendingSpatialIndex`/`HeldCenterIndex`. Baselines only |
 | `orion4` | v3 plus the structure-generator thread-safety patch |
-| `orion5` .. `orion5.9` (`OrionV5.kt`, `OrionParallelSteps.kt`) | Admission window of `-Dorion.maxinflight` chunks; each generation step runs on the background pool instead of vanilla's single `worldgen` executor (#62) |
+| `orion5` .. `orion5.10` (`OrionV5.kt`, `OrionParallelSteps.kt`) | Admits up to `-Dorion.maxinflight` chunks and dispatches generation steps to the background pool (#62) |
 
 Within v5.x each version is the previous one plus patches, so a result file's patch lines show
 what actually loaded.
@@ -46,6 +46,51 @@ gate legacy 26.1.1 compute patches (`DensitySimdPatch`, `DensityCellPatch`, `Imp
 26.1.1 and 26.3 run from the same agent jar without silently dropping active targets (`requireInstalled`
 still enforces every present target). `SavedWorldProbe.kt` verifies saved region NBT via `RegionFileStorage`.
 
+### The 26.3 path
+
+`Orion5Profile` parses the scheduler suffix as an integer. The launcher and agent use the
+same version gates. `TerrainPatch` runs only for `orion5.10` with the volume terrain classes
+present. It checks the selected transform targets before timing. The Java kernels take arrays
+and primitives. The agent resolves Minecraft types inside the server class loader.
+
+* `VolumeNoise` groups vertical samples by noise lattice cell. The table stores the final
+  gradient permutation, including the adjacent wraparound gradient. Rounding order matters.
+  `VolumeVector` evaluates complete groups of adjacent Y positions within that cell.
+  The preferred vector width is reported in `vectorWidth`. Short tails, an absent
+  vector module and `-Dorion.simd=scalar` take the scalar path.
+* `VolumeCell` handles complete 4 by 8 by 4 interpolation cells in ordinary density
+  buffers. It preserves the seven successive float additions down each column. Partial
+  cells use the original sampler. `StructureDensityPatch` visits each structure piece
+  and junction in order, adding its contribution only within reach of the kernel.
+* `ColumnPatch` handles a run of 15 air or default rock blocks during terrain fill.
+  The air shortcut requires a matching fluid picker above both the sea and aquifer
+  cutoffs. The rock shortcut requires an empty column in a four-bit section with the
+  expected palette, a non-ticking dry block and both heightmap predicates. The original
+  code still processes the last position and sets the aquifer's fluid update flag.
+* `MaterialPatch` compiles the server's actual rules. `MaterialPlan` shortcuts only decisions it
+  can prove. The original evaluator handles unknown rules, boundary cases and possible ore.
+  A `finally` block returns the borrowed buffers. `DensityPoolPatch` separately releases the
+  cached volumes owned by a closing noise chunk.
+* `SectionPatch` acquires the section locks for an ordinary protochunk once per surface
+  pass. Its setter checks the calling thread against the lock owner before using the
+  existing unchecked overload. Cleanup releases only the acquired locks, in reverse
+  order, even if material compilation or evaluation fails.
+* `GradientPatch` handles the one float that a vertical material gradient draws at
+  a position. With the exact Xoroshiro factory it uses the same positional seed,
+  the server's 128-bit generator and the high 24 bits of the first result. Other
+  factories use the original call. No generator state is reused across positions.
+* `AquiferGrid` caches the horizontal part of the twelve distance calculations, retaining the
+  original order on ties. `ClimateIndex` flattens the server's tree, keeping its per-thread
+  previous result. Unsupported inputs use the server search.
+* `LightPagesPatch` copies a table of 512 page references for each visible snapshot.
+  `SkyColumnsPatch` uses 256 pages for the separate map of top sky sections.
+  Writers clone a shared page before its first mutation. Missing columns read the
+  default from the current snapshot, even if the page predates a change to the
+  lowest section. Vanilla still manages the light arrays, read cache and publication.
+  The opt-in #77 probe disables both patches.
+  With `-Dorion.lightAllocation=true`, the agent brackets the map clones with per-thread
+  byte counters. The ordinary timing path has no probes at those call sites.
+
 ## C1GC
 
 From v5.4, finished chunks are reclaimed so a 65,536-chunk run fits in memory. Per-chunk
@@ -53,15 +98,30 @@ lifecycle (`c1gc/ChunkLifecycle.kt`): `ACTIVE -> QUARANTINED -> COLLECTIBLE -> D
 PERSISTED`, and illegal transitions throw.
 
 - QUARANTINED: outside `RETAIN_RADIUS` (12) of the frontier, not yet proven safe.
-- COLLECTIBLE: tickets, POI sections and distance-manager entries cleared. Ticket removals are
-  batched (`BATCH_SIZE = 64`) so the distance graph settles once per batch (#69).
-- DETACHED: heavy state copied out, the chunk is garbage-collectable.
+- At `COLLECTIBLE`, Orion has requested ticket removal, processed a bounded set of
+  distance updates and unloads, and cleared POI entries. It groups the updates into
+  batches of 64 (#69).
+- At `DETACHED`, Minecraft has produced the snapshot for asynchronous encoding.
+  The JVM can collect the original chunk once all remaining references disappear.
 - PERSISTED: written to vanilla `.mca` files under `servers/.run/headless/dimensions/`.
 
-Reclamation arms only when old-gen usage passes `-Dorion.c1gc.pressure` (0.5 on v5.5, 0.3 on
-v5.6+, 0 means always on). Other knobs: `orion.c1gc.compression` (`lz4` default),
-`orion.c1gc.ringCapacity` (512), `orion.c1gc.maxIoWorkers`. Wipe the dimensions directory between
-runs. Full story in `src/main/kotlin/io/github/eath1283/worldgend/c1gc/README.md` and #69-#71.
+The old-generation threshold (`-Dorion.c1gc.pressure`) defaults to 0.5 on v5.5 and 0.3
+from v5.6 onward. With 26.3 terrain, 5.10 uses zero to start streaming eligible chunks
+immediately at tile 12 in the Overworld, tile 15 in the Nether and tile 18 in the End.
+The cutoffs reflect the 16 GiB ParallelGC experiments in #94. A write permit covers submission
+through completion of the callback. Flush waits for all permits and checks that the
+persisted and detached counts agree. A full encoder queue pauses new admissions. The poll
+thread retries up to one batch of snapshots between Minecraft tasks so it can keep answering
+worker requests even when a write depends on those workers.
+
+The default codec is LZ4. `orion.c1gc.ringCapacity` and `orion.c1gc.maxPendingWrites`
+both default to 512 and bound different queues. Benchmark in fresh directories.
+The queues have fixed limits, but the lifecycle map and other server data can
+grow with the world. Minecraft can retain holders through separate loading
+tickets for structure references after Orion removes its `FULL` ticket.
+At 1,048,576 targets the 5.10 heap still reached 9.7 GiB after a full GC.
+See `src/main/kotlin/io/github/eath1283/worldgend/c1gc/README.md`
+and #69–71, #89–90, #94 and #96.
 
 ## Correctness checks
 
@@ -70,6 +130,24 @@ Timing runs leave verification off. For correctness use a small tile with
 `-Dorion.parallelSteps.verify=true`, `-Dorion.simd.verify=true` and
 `-Ddescribe.histogramfile=<path>` (SHA-256 over every block position, #66). "Bit-exact" claims in
 the docs mean equal digests in this mode.
+
+The v5.10 study adds `-Dorion.terrain.verify=true` to check shortcuts against server
+calculations. `findings/run_orion510.py --mode check` checks live block and biome hashes,
+decodes the saved palettes through the server's block codec and checks the round trip.
+The probe derives expected point-of-interest coordinates and types from the saved blocks with
+the server registry. It also compares serialized states, biomes, heightmaps, light, points
+of interest, structure starts and references between arms. Nether fortress starts own
+their mutable piece weights in all patched modes.
+
+In ordered mode INITIALIZE_LIGHT waits for feature writers one chunk away. A target
+on the edge also waits for the adjacent exterior chunks to reach LIGHT. Only target
+chunks take this second dependency, so the outer ring cannot wait back on the target.
+`region` orders feature work within two chunks of the requested square. `closure`
+also follows lower-color dependencies beyond that bound. The `boundaryLights`
+counter measures distinct exterior requests. Older `region` results used a one-chunk
+feature boundary and can differ near the perimeter. The control flag
+`-Dorion.orderBoundaryLight=false` restores that extent and skips the exterior LIGHT
+requests. Neither wait applies to ordinary runs.
 
 ## Gotchas
 

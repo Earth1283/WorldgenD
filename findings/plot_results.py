@@ -1615,6 +1615,9 @@ def plot_orion_v5_evolution(out_path):
         lb = list(csv.DictReader(f))
     with (HERE / "orion_results.csv").open(newline="") as f:
         res = list(csv.DictReader(f))
+    # The v5.9 points in #83 are 26.1.1 runs. Keep the new 26.3 controls separate.
+    new_labels = {r["label"] for r in res if r["config"].startswith("o510_")}
+    lb = [r for r in lb if r["run_label"] not in new_labels]
     with (HERE / "orion52_results.csv").open(newline="") as f:
         r52 = list(csv.DictReader(f))
     with (HERE / "orion59_runs.csv").open(newline="") as f:
@@ -1630,6 +1633,7 @@ def plot_orion_v5_evolution(out_path):
         rows = [
             r for r in res
             if r["scheduler"] == sched and int(r["chunks"]) == chunks
+            and not r["config"].startswith("o510_")
             and "ablat" not in r["label"].lower() and "window 64" not in r["label"].lower()
         ]
         if sched == "orion5.9" and chunks == 65536:
@@ -1941,6 +1945,606 @@ def plot_profile88(throughput_path, stage_path):
     plt.close(fig)
 
 
+def _orion510_rows(name):
+    with (HERE / f"orion510_{name}.csv").open(newline="") as f:
+        return list(csv.DictReader(f))
+
+
+def _orion510_axes(ax):
+    ax.grid(axis="y", color=GRIDLINE, lw=0.7, zorder=0)
+    ax.set_axisbelow(True)
+    ax.spines[["top", "right", "left"]].set_visible(False)
+    ax.tick_params(length=0, pad=6, labelsize=9)
+    ax.yaxis.label.set_size(9)
+    ax.xaxis.label.set_size(9)
+
+
+def plot_orion510_pressure(path):
+    progress = _orion510_rows("progress")
+    seconds = _orion510_rows("seconds")
+    fig, (chunks, cpu) = plt.subplots(1, 2, figsize=(12.2, 4.75))
+    for ax in (chunks, cpu):
+        _orion510_axes(ax)
+    for arm, name, color in (("base", "30% threshold", SERIES[1]), ("early", "Immediate", SERIES[0])):
+        for n in (1, 2):
+            rows = [r for r in progress if r["label"] == f"pressure_t16_r{n}_{arm}"]
+            rows = [r for r in rows if 24_000 < int(r["completed"]) < 35_000]
+            chunks.plot([int(r["completed"]) for r in rows], [int(r["interval_ms"]) / 1e3 for r in rows],
+                        color=color, lw=1.65, marker="o" if n == 1 else "s", markersize=3.8,
+                        alpha=1 if n == 1 else 0.63, label=name if n == 1 else None)
+    chunks.set(ylim=(0, 25), xlabel="Completed chunks", ylabel="Seconds per 655 chunks")
+    chunks.xaxis.set_major_formatter(mticker.StrMethodFormatter("{x:,.0f}"))
+    chunks.set_title("Two pairs at the same coordinates", loc="left", pad=11, fontsize=11)
+    chunks.legend(frameon=False, fontsize=9, loc="upper right")
+    chunks.text(29_000, 21.4, "22.0–22.7 s", ha="right", color=SERIES[1], fontsize=9.5)
+    chunks.text(30_500, 4.3, "2.4–2.5 s", ha="left", color=SERIES[0], fontsize=9.5)
+
+    profile = "baseline_jfr_t16"
+    timing = {int(r["completed"]): int(r["elapsed_ms"]) / 1e3 for r in progress if r["label"] == profile}
+    trace = [r for r in seconds if r["label"] == profile and 98 <= int(r["second"]) <= 161]
+    cpu.axvspan(timing[28_820], timing[29_475], facecolor=SERIES[1], alpha=0.10)
+    for key, name, color in (("worker", "Worldgen workers", SERIES[0]), ("io", "I/O and C1GC", SERIES[1])):
+        cpu.plot([int(r["second"]) for r in trace], [int(r[key]) for r in trace], label=name, color=color, lw=1.7)
+    cpu.set(xlabel="Seconds since fill started", ylabel="JFR execution samples per second", ylim=(0, 560))
+    cpu.set_title("Activity as the 30% threshold trips", loc="left", pad=11, fontsize=11)
+    cpu.legend(frameon=False, fontsize=9, ncol=2, loc="upper center")
+    fig.suptitle("#90   Late reclamation pauses generation near chunk 29,000", x=0.03, ha="left", fontsize=14)
+    fig.text(0.03, 0.034, "Minecraft 26.3   /   Orion 5.9   /   65,536 chunks   /   7 workers   /   16 GiB ParallelGC"
+             "      •      The shaded interval covers 28,820 to 29,475 completions in a separate recording.",
+             fontsize=8.5, color=INK_SECONDARY)
+    fig.tight_layout(rect=(0.01, 0.071, 0.99, 0.92), w_pad=2.3)
+    fig.savefig(path, dpi=150)
+    plt.close(fig)
+
+
+def plot_orion510_terrain(path):
+    rows = {r["label"]: r for r in _orion510_rows("runs")}
+    groups = [
+        ("ablate", "full", "First snapshot", [
+            ("noVolume", "Volume noise"), ("noMaterial", "Material rules"),
+            ("noHeight", "Heightmap skip"), ("noSolid", "Single-block write"),
+            ("noAquifer", "Aquifer scratch")]),
+        ("isolate", "all", "Second snapshot", [
+            ("noGrid", "Aquifer distances"), ("noClimate", "Climate index"),
+            ("noPool", "Buffer return"), ("noOre", "Ore scratch")]),
+    ]
+    fig, axes = plt.subplots(1, 2, figsize=(11.6, 4.8), sharex=True)
+    for ax, (tag, reference, title, tests) in zip(axes, groups):
+        _orion510_axes(ax)
+        ax.grid(False, axis="y")
+        ax.grid(axis="x", color=GRIDLINE, lw=0.7)
+        ax.axvline(0, color=INK_SECONDARY, lw=0.85)
+        ax.set(yticks=range(len(tests)), yticklabels=[name for _, name in tests],
+               xlabel="Worker CPU seconds saved", xlim=(-55, 95), ylim=(4.5, -0.5))
+        ax.tick_params(axis="y", colors=INK_SECONDARY)
+        ax.set_title(title, loc="left", fontsize=11, pad=13)
+        for i, (arm, _) in enumerate(tests):
+            values = []
+            for n in (1, 2):
+                prefix = f"{tag}_t16_r{n}_"
+                values.append(float(rows[prefix + arm]["worker_cpu_s"])
+                              - float(rows[prefix + reference]["worker_cpu_s"]))
+            ax.plot(values, [i, i], color=BASELINE, lw=1.5, zorder=2)
+            for j, (x, marker) in enumerate(zip(values, ("o", "s"))):
+                ax.scatter(x, i, color=SERIES[j], marker=marker, s=47, edgecolors=SURFACE,
+                           linewidths=.9, zorder=3, label=f"Round {j+1}" if i == 0 else None)
+    axes[1].legend(loc="lower right", frameon=False, ncol=2, fontsize=9, columnspacing=1)
+    fig.suptitle("#91   Which changes saved CPU in both rounds?", x=.028, ha="left", fontsize=14)
+    fig.text(.028, .89, "Each point compares the same build with one switch off and on. Negative values mean the change cost CPU.",
+             fontsize=9.5, color=INK_SECONDARY)
+    fig.text(.028, .024, "Minecraft 26.3   /   65,536 chunks   /   7 configured workers   /   C1GC pressure 0   /   Reversed order in round 2. "
+             "The two snapshots have different controls.", fontsize=8.6, color=INK_SECONDARY)
+    fig.tight_layout(rect=(.014, .065, .99, .87), w_pad=2.5)
+    fig.savefig(path, dpi=150)
+    plt.close(fig)
+
+
+def plot_orion510_sweep(path):
+    tests = [
+        ("core", "5.10 control"), ("shape", "Cells and structures"), ("spans", "Air and rock runs"),
+        ("points", "Single-point Perlin"), ("region", "Native region cache"), ("simd", "Eight-lane noise"),
+        ("strata", "Cells, structures and runs"), ("full", "All five experiments"),
+    ]
+    runs = {r["label"]: r for r in _orion510_rows("runs") if r["label"].startswith("sweep_t16_")}
+    fig, axes = plt.subplots(1, 2, figsize=(11.8, 5.25), sharey=True)
+    for ax, field, scale, title in [
+        (axes[0], "cps", 1, "Chunks per second"),
+        (axes[1], "jvm_worker_bytes", 1e9, "Worker allocation, GB"),
+    ]:
+        _orion510_axes(ax)
+        ax.grid(False, axis="y")
+        ax.grid(axis="x", color=GRIDLINE, lw=.7)
+        ax.set_title(title, loc="left", fontsize=11, pad=10)
+        ax.set(yticks=range(len(tests)), yticklabels=[label for _, label in tests], ylim=(7.5, -.5))
+        ax.tick_params(axis="y", colors=INK_SECONDARY)
+        ax.axhspan(5.55, 6.45, color=SERIES[0], alpha=.09, lw=0)
+        for i, (name, _) in enumerate(tests):
+            values = [float(runs[f"sweep_t16_r{r}_{name}"][field]) / scale for r in (1, 2)]
+            for r, (v, offset, marker) in enumerate(zip(values, (-.125, .125), ("o", "s"))):
+                ax.scatter(v, i + offset, color=SERIES[r], marker=marker, s=36, linewidths=.65,
+                           edgecolors=SURFACE, zorder=3, label=f"Round {r+1}" if i == 0 else None)
+        if field == "cps":
+            ax.margins(x=.1)
+        else:
+            ax.set_xlim(left=0)
+    fig.suptitle("#91   What changed when the experiments ran together?", x=.023, y=.988, ha="left", fontsize=14)
+    fig.legend(*axes[0].get_legend_handles_labels(), ncol=2, loc="upper left", bbox_to_anchor=(.015, .928),
+               fontsize=9, frameon=False)
+    fig.text(.023, .027, "65,536 chunks per JVM   /   The highlighted combination uses the first two changes. "
+             "Both rounds used the same 5.10 build with immediate reclamation.", fontsize=8.7, color=INK_SECONDARY)
+    fig.tight_layout(rect=(.01, .065, .99, .86), w_pad=2.2)
+    fig.savefig(path, dpi=150)
+    plt.close(fig)
+
+
+def plot_orion510_edge_light(path):
+    rows = _orion510_rows("edge_light")
+    samples = [r for r in rows if int(r["chunks"]) == 256]
+    before = [r for r in samples if not int(r["boundaryLights"] or 0)]
+    after = [r for r in samples if int(r["boundaryLights"] or 0)]
+    reference, = {int(r["skylight"]) for r in rows if int(r["chunks"]) == 1024}
+    labels = {r["label"] for r in before}
+    counts = np.zeros((16, 16))
+    for r in _orion510_rows("edge_positions"):
+        if r["label"] in labels:
+            counts[int(r["z"]) + 306, int(r["x"]) + 306] += int(r["light_diff"])
+    changed = np.count_nonzero(counts)
+    fig, (square, level) = plt.subplots(1, 2, figsize=(11.6, 4.85), width_ratios=(1, 1.45))
+    fig.suptitle("#93   Light entering from outside the requested square", x=.023, y=.985,
+                 ha="left", fontsize=14)
+    square.set_title(f"Without the ring    /    {changed} chunks differ", loc="left", pad=12, fontsize=10.5)
+    colors = LinearSegmentedColormap.from_list("light", ["#e5ebf2", SERIES[1]])
+    square.imshow(counts, cmap=colors, vmin=0, vmax=len(before), interpolation="none")
+    ticks = [0, 5, 10, 15]
+    for axis in (square.xaxis, square.yaxis):
+        axis.set_ticks(ticks, labels=[str(i - 306) for i in ticks])
+        axis.set_ticks(np.arange(-.5, 16), minor=True)
+    square.tick_params(which="both", length=0, pad=5, labelsize=8.5)
+    square.grid(False)
+    square.grid(which="minor", color="white", lw=1.25)
+    square.spines[:].set_visible(False)
+    square.set_xlabel("Chunk X", fontsize=9)
+    square.set_ylabel("Chunk Z", fontsize=9)
+    square.scatter(15, 2, s=42, color=INK_PRIMARY, edgecolor="white", linewidth=1.2, zorder=4)
+    _orion510_axes(level)
+    level.set_title("Sky light at one opening on the marked chunk's east edge", loc="left",
+                    pad=12, fontsize=10.5)
+    level.set_ylim(0, 15.5)
+    level.set_yticks([0, 3, 5, 8, 10, 13, 15])
+    level.set_ylabel("Stored sky light level")
+    level.axhline(reference, color=INK_SECONDARY, ls="--", lw=1.2)
+    level.text(0, reference + .55, f"Interior of the larger square   /   {reference}",
+               color=INK_SECONDARY, fontsize=9)
+    for offset, group, color in [(0, before, SERIES[1]), (len(before) + 2, after, SERIES[0])]:
+        level.scatter(np.arange(len(group)) + offset, [int(r["skylight"]) for r in group],
+                      color=color, s=39, edgecolor="white", linewidth=.7, zorder=4)
+    level.set_xticks([(len(before) - 1) / 2, len(before) + 2 + (len(after) - 1) / 2],
+                     [f"Without ring   /   {len(before)} runs", f"With ring   /   {len(after)} runs"])
+    level.axvline(len(before) + .5, color=GRIDLINE, lw=1)
+    fig.text(.023, .025, "Orange squares mark saved light differences from the larger world. "
+             "Each dot is one fresh JVM at block (−4641, 60, −4852), seed 69.", fontsize=8.7, color=INK_SECONDARY)
+    fig.tight_layout(rect=(.01, .07, .99, .965), w_pad=2.2)
+    fig.savefig(path, dpi=150)
+    plt.close(fig)
+
+
+def plot_orion510_boundary(path):
+    runs = {r["label"]: r for r in _orion510_rows("runs")}
+    fig, (size, writes) = plt.subplots(1, 2, figsize=(11.9, 4.55), width_ratios=(1.15, 1))
+    for ax in size, writes:
+        _orion510_axes(ax)
+    size.axhline(0, color=INK_SECONDARY, lw=.9)
+    size.set(xticks=range(3), xticklabels=["25,600", "30,976", "36,864"], ylim=(-13, 14),
+             xlabel="Target chunks", ylabel="Time saved by starting immediately")
+    size.set_title("5.10    /    Immediate vs 30% old-gen trigger", loc="left", pad=13, fontsize=10.5)
+    size.yaxis.set_major_formatter(mticker.PercentFormatter(xmax=100, decimals=0))
+    for i, tile in enumerate((10, 11, 12)):
+        for n, offset in ((1, -.16), (2, .16)):
+            group = f"boundary_t{tile}_r{n}_"
+            left, right = (int(runs[group + arm]["total_ms"]) for arm in ("defer", "early"))
+            gain = 100 * (1 - right / left)
+            size.bar(i + offset, gain, .28, color=SERIES[0] if gain > 0 else SERIES[1],
+                     alpha=1 if n == 1 else .7)
+            size.text(i + offset, gain + (1 if gain > 0 else -1.1), f"{gain:+.1f}%",
+                      ha="center", va="center", fontsize=9)
+    writes.set_title("5.9    /    Storage flush requests at 65,536", loc="left", pad=13, fontsize=10.5)
+    writes.set(xticks=[0, 1], xticklabels=["DSYNC off", "DSYNC on"], ylabel="Requests on vda",
+               ylim=(0, 275_000), xlim=(-.55, 1.55))
+    writes.yaxis.set_major_formatter(mticker.StrMethodFormatter("{x:,.0f}"))
+    for i, arm in enumerate(("async", "sync")):
+        for n, offset in ((1, -.16), (2, .16)):
+            count = int(runs[f"disk_t16_r{n}_{arm}"]["disk_flushes"])
+            writes.bar(i + offset, count, .28, color=SERIES[i], alpha=1 if n == 1 else .7)
+            writes.text(i + offset, count + 6700, f"{count:,}", fontsize=9, ha="center")
+    fig.suptitle("#94   When to reclaim chunks and what synchronous writes cost",
+                 fontsize=14, x=.027, ha="left")
+    fig.text(.027, .881, "Each group shows rounds 1 and 2. The 30% trigger fired only at 36,864 chunks in the size sweep.",
+             fontsize=9.5, color=INK_SECONDARY)
+    fig.text(.027, .028, "Minecraft 26.3   /   16 GiB ParallelGC   /   7 workers   /   Before the poller fix. "
+             "Device counts cover the entire VM during generation and flush.", fontsize=8.6, color=INK_SECONDARY)
+    fig.tight_layout(rect=(.014, .075, .99, .86), w_pad=2.3)
+    fig.savefig(path, dpi=150)
+    plt.close(fig)
+
+
+def plot_orion510_threshold(path):
+    names = {"overworld": "Overworld", "the_nether": "Nether", "the_end": "End"}
+    pairs = {}
+    for row in _orion510_rows("runs"):
+        if row["build"] != "confirmation" or not row["label"].startswith("threshold_"):
+            continue
+        case = (row["dimension"], int(row["chunks"]))
+        rep, arm = row["label"].rsplit("_", 2)[1:]
+        pairs.setdefault(case, {}).setdefault(rep, {})[arm] = row
+    cases = sorted(pairs, key=lambda c: (list(names).index(c[0]), c[1]))
+    fig, (timing, trigger) = plt.subplots(1, 2, figsize=(12, 2.35 + .48 * len(cases)),
+                                          gridspec_kw={"width_ratios": [1.5, 1]}, sharey=True)
+    for ax in (timing, trigger):
+        _orion510_axes(ax)
+        ax.grid(False, axis="y")
+        ax.grid(True, axis="x", color=GRIDLINE, linewidth=.7)
+        ax.xaxis.set_major_formatter(mticker.PercentFormatter(100, decimals=0))
+    timing.set_title("Time saved by starting C1GC immediately", loc="left", pad=10, fontsize=11)
+    trigger.set_title("When the 30% trigger fired", loc="left", pad=10, fontsize=11)
+    timing.axvline(0, color=INK_SECONDARY, lw=1)
+    timing.set_yticks(range(len(cases)), [f"{names[dim]}    {n:,}" for dim, n in cases])
+    timing.set_ylim(len(cases) - .45, -.55)
+    timing.xaxis.set_major_locator(mticker.MaxNLocator(7, integer=True))
+    timing.set_xlabel("Share of elapsed time with the 30% trigger", labelpad=9)
+    timing.margins(x=.12)
+    trigger.set_xticks([0, 25, 50, 75, 100])
+    trigger.set_xlim(-2, 122)
+    trigger.set_xlabel("Share of target chunks completed", labelpad=9)
+    for i, case in enumerate(cases):
+        if i and case[0] != cases[i - 1][0]:
+            for ax in (timing, trigger):
+                ax.axhline(i - .5, color=GRIDLINE, linewidth=1)
+        no_trigger = 0
+        for rep, arms in sorted(pairs[case].items()):
+            y = i - .13 if rep == "r1" else i + .13
+            color = SERIES[0 if rep == "r1" else 1]
+            late, early = arms["defer"], arms["early"]
+            delta = 100 * (1 - int(early["total_ms"]) / int(late["total_ms"]))
+            timing.plot([0, delta], [y, y], color=color, lw=1.8)
+            timing.scatter(delta, y, color=color, s=30, zorder=3)
+            start = int(late["armed_at"])
+            if start >= 0:
+                trigger.scatter(100 * start / case[1], y, color=color, s=30, zorder=3)
+            else:
+                no_trigger += 1
+                missing_y = y
+        if no_trigger:
+            trigger.text(103, i if no_trigger == 2 else missing_y, "Never", fontsize=8.5,
+                         va="center", color=INK_SECONDARY)
+    fig.suptitle("#94   The cost of early reclamation depends on the dimension and size",
+                 x=.025, y=.985, ha="left", fontsize=14)
+    fig.text(.025, .89, "Minecraft 26.3   /   16 GiB ParallelGC with compact headers   /   "
+             "Positive values favor starting immediately.", fontsize=9.5, color=INK_SECONDARY)
+    for x, color, name in [(.785, SERIES[0], "Round 1"), (.88, SERIES[1], "Round 2")]:
+        fig.text(x, .89, name, color=color, fontsize=9.5, weight="bold")
+    fig.tight_layout(rect=(.014, .026, .99, .86), w_pad=2.6)
+    fig.savefig(path, dpi=150)
+    plt.close(fig)
+
+
+def plot_orion510_release(path):
+    pairs = [r for r in _orion510_rows("pairs")
+             if r["base"].startswith(("final_t", "distance_t64_")) and r["build"] == "release"]
+    by_size = {n: sorted((r for r in pairs if int(r["chunks"]) == n), key=lambda r: r["base"])
+               for n in (6400, 65536, 262144, 1048576)}
+    rates = [1000 * int(r["chunks"]) / int(r[k]) for r in pairs for k in ("base_ms", "candidate_ms")]
+    low = max(25, int((min(rates) - 8) // 25) * 25)
+    high = int((max(rates) + 32) // 25) * 25
+    ticks = list(range(low, high + 1, 25))
+    widths = [max(4, len(rows)) for rows in by_size.values()]
+    fig, axes = plt.subplots(1, len(by_size), figsize=(13.4, 5.65), sharey=True, width_ratios=widths)
+    for ax, (size, rows) in zip(axes, by_size.items()):
+        _orion510_axes(ax)
+        ax.set(ylim=(low, high), yticks=ticks, xlim=(.4, len(rows) + .6),
+               xticks=range(1, len(rows) + 1))
+        ax.set_title(f"{size:,} chunks", fontsize=11, pad=13)
+        for n, row in enumerate(rows, start=1):
+            values = [1000 * size / int(row[k]) for k in ("base_ms", "candidate_ms")]
+            ax.plot([n, n], values, lw=1.5, color=BASELINE, zorder=2)
+            for y, name, marker, color in zip(values, ("Orion 5.9", "Orion 5.10"), ("o", "s"), (SERIES[1], SERIES[0])):
+                ax.scatter(n, y, marker=marker, color=color, s=56, zorder=3, edgecolors=SURFACE,
+                           linewidths=.8, label=name if n == 1 else None)
+    axes[0].set_ylabel("Chunks per second", labelpad=10)
+    other = axes[-1].secondary_yaxis("right")
+    other.set_yticks(ticks, [f"{1000 / t:.2f}" for t in ticks])
+    other.set_ylabel("eMSPC", labelpad=10, fontsize=9)
+    other.spines["right"].set_visible(False)
+    other.tick_params(length=0, pad=8, labelsize=9)
+    fig.suptitle("#92 and #96   Minecraft 26.3 throughput by run size", x=.028, y=.975, ha="left", fontsize=14)
+    fig.text(.028, .882, "Each line connects two fresh JVMs. Orion 5.9 ran first in odd rounds and second in even rounds.",
+             fontsize=9.5, color=INK_SECONDARY)
+    fig.legend(*axes[0].get_legend_handles_labels(), loc="upper right", bbox_to_anchor=(.978, .985),
+               ncol=2, frameon=False, columnspacing=1, fontsize=10)
+    fig.text(.5, .09, "Round within each size", ha="center", fontsize=9.5, color=INK_SECONDARY)
+    fig.text(.028, .028, "Overworld   /   Seed 69   /   7 workers   /   32 in flight   /   16 GiB ParallelGC   /   "
+             "Generation and C1GC flush included. World export and profiling off.", fontsize=8.5, color=INK_SECONDARY)
+    fig.tight_layout(rect=(.01, .12, .99, .86), w_pad=1.6)
+    fig.savefig(path, dpi=150)
+    plt.close(fig)
+
+
+def plot_orion510_allocations(path):
+    arms = [("stock", "5.9  ·  30%"), ("stream", "5.9  ·  Early"),
+            ("copy", "5.10, full map  ·  30%"), ("copyEarly", "5.10, full map  ·  Early"),
+            ("pagesLate", "5.10, pages  ·  30%"), ("pages", "5.10, pages  ·  Early")]
+    records = {r["label"]: r for r in _orion510_rows("runs")
+               if r["mode"] == "light" and r["label"].startswith("maps_t16_")}
+    limit = int(max(int(r["jvm_worker_bytes"]) for r in records.values()) / 1e11 + 1.8) * 100
+    fig, axes = plt.subplots(1, 2, figsize=(12.5, 5.15), sharey=True)
+    y = [6, 5, 3.5, 2.5, 1, 0]
+    for n, ax in enumerate(axes, start=1):
+        _orion510_axes(ax)
+        ax.grid(False, axis="y")
+        ax.grid(True, axis="x", color=GRIDLINE, lw=.7)
+        ax.set_xlim(0, limit)
+        ax.set_xticks(range(0, limit + 1, 200))
+        ax.set_yticks(y, [label for _, label in arms], color=INK_SECONDARY)
+        ax.set_title(f"Round {n}", loc="left", fontsize=10.5, pad=9)
+        ax.set_xlabel("GB allocated by generation workers", labelpad=9)
+        for j, (arm, _) in enumerate(arms):
+            row = records[f"maps_t16_r{n}_{arm}"]
+            total = int(row["jvm_worker_bytes"])
+            clones = int(row["map_clone_bytes"])
+            values = [int(row["sky_bytes"]), int(row["block_bytes"]),
+                      int(row["top_bytes"]) + int(row["page_bytes"]), total - clones]
+            offset = 0
+            for count, color, name in zip(values, [*SERIES[:3], BASELINE],
+                                          ["Sky light map", "Block light map", "Sky column tops and pages",
+                                           "Other worker allocations"]):
+                ax.barh(y[j], count / 1e9, left=offset / 1e9, color=color, height=.69,
+                        label=name if not j else None)
+                offset += count
+            ax.text(total / 1e9 + 10, y[j], f"{total / 1e9:.1f}", va="center", fontsize=8.7)
+    fig.suptitle("#91   Where the workers allocated memory", x=.025, ha="left", y=.99, fontsize=14)
+    fig.legend(*axes[0].get_legend_handles_labels(), ncol=4, loc="upper left",
+               bbox_to_anchor=(.018, .939), fontsize=9, columnspacing=2.2, frameon=False)
+    fig.text(.025, .027, "65,536 chunks   /   Early starts C1GC at pressure 0. "
+             "The colored areas count bytes inside map clones. Totals include memory reused after GC.",
+             fontsize=8.6, color=INK_SECONDARY)
+    fig.tight_layout(rect=(.01, .074, .99, .88), w_pad=2.5)
+    fig.savefig(path, dpi=150)
+    plt.close(fig)
+
+
+def plot_orion510_headers(path):
+    rows = [r for r in _orion510_rows("headers") if r["build"] in ("headers", "resident")]
+    metrics = [("jvm_total_bytes_saved_pct", "ab", "Less JVM allocation"),
+               ("non_filler_bytes_saved_pct", "resident", "Less live heap after GC"),
+               ("rate_gain_pct", "ab", "More chunks per second")]
+    groups = [(n, engine) for n in (6400, 65536) for engine in ("orion5.9", "orion5.10")]
+    fig, axes = plt.subplots(1, 3, figsize=(12.4, 4.5), sharey=True)
+    levels = [4, 3, 1, 0]
+    for ax, (key, mode, title) in zip(axes, metrics):
+        _orion510_axes(ax)
+        ax.grid(False, axis="y")
+        ax.grid(True, axis="x", color=GRIDLINE, linewidth=.7)
+        ax.axvline(0, color=BASELINE, lw=1.25)
+        ax.set_yticks(levels, [f"{n:,}   /   {engine.removeprefix('orion')}" for n, engine in groups])
+        ax.set_ylim(-.75, 4.75)
+        ax.xaxis.set_major_formatter(mticker.PercentFormatter(100, decimals=0))
+        ax.xaxis.set_major_locator(mticker.MaxNLocator(5, integer=True))
+        ax.set_title(title, loc="left", fontsize=10.8, pad=10)
+        for y, (n, engine) in zip(levels, groups):
+            data = [float(r[key]) for r in rows if r["mode"] == mode and int(r["chunks"]) == n
+                    and r["scheduler"] == engine]
+            color = SERIES[0 if engine == "orion5.10" else 1]
+            for i, value in enumerate(data):
+                yy = y + .31 * ((len(data) - 1) / 2 - i)
+                ax.plot([0, value], [yy, yy], lw=1.4, color=color, alpha=.65)
+                ax.scatter(value, yy, marker="s" if engine == "orion5.10" else "o",
+                           color=color, edgecolors=SURFACE, linewidths=.7, s=46, zorder=3)
+        ax.margins(x=.14)
+    fig.suptitle("#99   Compact object headers on OpenJDK 25, before the sky column change",
+                 x=.027, y=.985, ha="left", fontsize=14)
+    fig.text(.027, .86, "Chunks   /   Orion version            Each dot compares two JVMs. "
+             "Positive percentages favor compact headers.", fontsize=9.5, color=INK_SECONDARY)
+    fig.text(.027, .04, "16 GiB ParallelGC   /   Two pairs per setting, one for live heap at 65,536 chunks. "
+             "Live heap keeps the server reachable and excludes JVM filler arrays.", color=INK_SECONDARY, fontsize=8.8)
+    fig.tight_layout(rect=(.01, .09, .995, .83), w_pad=2)
+    fig.savefig(path, dpi=150)
+    plt.close(fig)
+
+
+def _orion510_ticket_heap(ax, readings):
+    live = {(int(r["chunks"]), r["stage"]): int(r["non_filler_bytes"]) / 2**20
+            for r in readings if r["stage"] != "drain"}
+    sizes = sorted(n for n, step in live if step == "settled")
+    peak = max(live.values())
+    for i, n in enumerate(sizes):
+        before, after = live[n, "settled"], live[n, "released"]
+        ax.barh(i, after, .29, color=SERIES[0])
+        ax.barh(i, before - after, .29, left=after, color="#f5a25b")
+        ax.text(0, i - .25, f"{n:,} chunks", ha="left", va="bottom", fontsize=10)
+        ax.text(peak, i - .25, f"{before:,.0f} → {after:,.0f} MiB", ha="right", va="bottom", fontsize=10)
+        ax.text(0, i + .22, f"{before - after:,.0f} MiB freed  ({100 * (1 - after / before):.1f}%)",
+                fontsize=9, va="top", color=INK_SECONDARY)
+    ax.set(ylim=(len(sizes) - .44, -.6), xlim=(0, peak))
+    ax.set_axis_off()
+    ax.set_title("Live heap after full GC, excluding filler", loc="left", fontsize=10.4, pad=12)
+
+
+def plot_orion510_tickets(path, release=False):
+    from matplotlib.colors import ListedColormap
+    from matplotlib.lines import Line2D
+    from matplotlib.patches import Patch
+
+    build = "origin" if release else "tickets"
+    rows = [r for r in _orion510_rows("ticket_positions") if r["build"] == build]
+    readings = _orion510_rows("tickets")
+    measured = {r["label"]: r for r in readings if r["stage"] == "drain"}
+    colors = [SURFACE, "#9ac6f3", "#f5a25b", SERIES[0]]
+    fig, axes = plt.subplots(1, 2, figsize=(11.8, 6.6))
+    for tile, ax in zip((64,) if release else (16, 32), axes):
+        selected = [r for r in rows if int(r["tile"]) == tile]
+        result = measured[selected[0]["label"]]
+        side = tile * 16
+        half = side // 2
+        edge = max(half + 16, 10 + max(abs(int(r[key])) for r in selected for key in ("x", "z")))
+        land = np.zeros((2 * edge, 2 * edge), dtype=np.uint8)
+        for row in selected:
+            x, z = int(row["x"]) + edge, int(row["z"]) + edge
+            r = 44 - int(row["level"])
+            land[z-r:z+r+1, x-r:x+r+1] = 2
+        end = edge + half
+        land[edge-half-11:end+11, end-23:end+11] = 1
+        land[edge-half:end, end-12:end] = 3
+        count = int(np.count_nonzero(land == 2))
+        if (count != int(result["extra_projection"]) or
+                np.count_nonzero(land) + int(result["additional44"]) != int(result["updating"])):
+            raise ValueError("Ticket projection disagrees with the recorded holder count")
+        extent = (-edge - .5, edge - .5, edge - .5, -edge - .5)
+        ax.imshow(land, cmap=ListedColormap(colors), vmin=0, vmax=3, extent=extent,
+                  origin="upper", interpolation="nearest")
+        ax.add_patch(plt.Rectangle((-half - .5, -half - .5), side, side, fill=False,
+                                   edgecolor=INK_SECONDARY, lw=.95))
+        ax.scatter([int(r["x"]) for r in selected], [int(r["z"]) for r in selected],
+                   color=INK_PRIMARY, s=3 if release else 8, edgecolors="none")
+        ax.set_title(f"{side:,} × {side:,} chunks    /    {len(selected)} tickets add {count:,} holders",
+                     loc="left", fontsize=10.4, pad=12)
+        ticks = [-half, -half // 2, 0, half // 2, half - 1]
+        ax.set(xticks=ticks, yticks=ticks, xlabel="Chunk x", ylabel="Chunk z")
+        ax.tick_params(length=0, labelsize=8.5, pad=4)
+        ax.spines[:].set_visible(False)
+    title = "Which chunks stay loaded after the write drain?"
+    caption = ("Minecraft 26.3   /   Orion 5.10   /   Seed 69   /   Outlines show the requested squares. "
+               "Each dot can keep a 17 × 17 square loaded. Overlaps count once.")
+    if release:
+        _orion510_ticket_heap(axes[1], readings)
+        title = "How much memory do the extra tickets keep in use?"
+        caption = ("Minecraft 26.3   /   Orion 5.10 diagnostic   /   Seed 69   /   Bars compare settled heap before "
+                   "and after ticket removal. The experiment ran after generation.")
+    fig.suptitle("#96   " + title, x=.027, y=.98, ha="left", fontsize=14)
+    handles = [Patch(facecolor=colors[i], label=label) for i, label in
+               [(3, "Last 12 columns"), (1, "Their dependencies"), (2, "Extra holders")]]
+    handles.append(Line2D([], [], marker="o", color=INK_PRIMARY, markersize=4, lw=0, label="Level-36 ticket"))
+    if release:
+        handles[0].set_label("Last 12 columns / remaining heap")
+        handles[2].set_label("Extra holders / freed heap")
+    fig.legend(handles=handles, loc="upper left", bbox_to_anchor=(.021, .935), ncol=4,
+               frameon=False, fontsize=9.5)
+    fig.text(.027, .024, caption, fontsize=8.6, color=INK_SECONDARY)
+    fig.tight_layout(rect=(.018, .104, .985, .87), w_pad=1)
+    fig.savefig(path, dpi=150)
+    plt.close(fig)
+
+
+def plot_orion510_admission(path):
+    rows = [r for r in _orion510_rows("runs") if r["label"].startswith("admission_")
+            and r["build"] == "release" and r["mode"] == "ab"]
+    if not rows:
+        return
+    fig, axes = plt.subplots(1, 3, figsize=(12.2, 4.45))
+    panels = [("cps", "Throughput", "Chunks per second"),
+              ("mspc_p50", "Median chunk latency", "Milliseconds"),
+              ("mspc_p99", "99th percentile latency", "Milliseconds")]
+    for ax, (key, title, unit) in zip(axes, panels):
+        _orion510_axes(ax)
+        ax.set_title(title, loc="left", fontsize=11, pad=10)
+        ax.set(xlabel="Chunks in flight", ylabel=unit, xticks=(16, 24, 32, 48))
+        ax.axvline(32, color=BASELINE, lw=1.1, ls=":", alpha=.8)
+        for index, mark in enumerate(("o", "s", "^", "D"), 1):
+            samples = sorted((r for r in rows if r["label"].startswith(f"admission_{index}_")),
+                             key=lambda r: int(r["window"]))
+            ax.plot([int(s["window"]) for s in samples], [float(s[key]) for s in samples],
+                    marker=mark, color=SERIES[index - 1], linewidth=1.3, markersize=5,
+                    label=f"Round {index}", alpha=.88)
+    fig.suptitle("#97   Orion 5.10 throughput and request latency", x=.027, y=.98, ha="left", fontsize=14)
+    fig.legend(*axes[0].get_legend_handles_labels(), ncol=4, loc="upper right",
+               bbox_to_anchor=(.99, 1), fontsize=9, frameon=False, columnspacing=1.2)
+    fig.text(.027, .035, "Minecraft 26.3   /   65,536 chunks   /   7 workers   /   16 GiB ParallelGC   /   "
+             "The dotted line marks the default window of 32.", color=INK_SECONDARY, fontsize=9)
+    fig.tight_layout(rect=(.005, .085, .995, .895), w_pad=1.6)
+    fig.savefig(path, dpi=150)
+    plt.close(fig)
+
+
+def plot_orion510_versions(path):
+    runs = {r["label"]: r for r in _orion510_rows("runs")
+            if r["label"].startswith(("controlServer_", "volumeServer_"))}
+    pairs = [(tag, n) for tag in ("controlServer", "volumeServer") for n in range(1, 5)]
+    groups = [[runs[f"{tag}_t16_r{n}_{arm}"] for arm in ("base", "candidate")] for tag, n in pairs]
+    ticks = [8, 7, 6, 5, 3, 2, 1, 0]
+    labels = [f"{group[0]['version']}    /    {n}" for group, (_, n) in zip(groups, pairs)]
+    fig, axes = plt.subplots(1, 2, figsize=(12.5, 5.0), sharey=True)
+    for ax, metric, title in zip(axes, ("cps", "jvm_worker_bytes"),
+                                 ("Chunks per second", "Worker allocation, GB")):
+        _orion510_axes(ax)
+        ax.grid(False, axis="y")
+        ax.grid(True, axis="x", color=GRIDLINE, lw=.7)
+        ax.set_yticks(ticks, labels)
+        ax.set_title(title, loc="left", fontsize=11, pad=10)
+        ax.axhline(4, lw=1, color=GRIDLINE)
+        for y, group in zip(ticks, groups):
+            values = [float(r[metric]) / (1e9 if metric == "jvm_worker_bytes" else 1) for r in group]
+            ax.plot(values, [y, y], color=BASELINE, lw=1.3, zorder=2)
+            for x, offset, color, name, shape in zip(values, (.12, -.12), (SERIES[1], SERIES[0]),
+                                                     ("Orion 5.9", "Orion 5.10"), ("o", "s")):
+                ax.scatter(x, y + offset, s=46, color=color, edgecolors=SURFACE, linewidths=.7,
+                           marker=shape, zorder=3, label=name if y == ticks[0] else None)
+        ax.margins(x=.08, y=.07)
+    axes[0].set_ylabel("Minecraft version   /   Round", labelpad=10)
+    axes[1].set_xlim(left=0)
+    fig.suptitle("#98   Same launcher settings, different Minecraft generation paths",
+                 x=.027, y=.98, ha="left", fontsize=14)
+    fig.legend(*axes[0].get_legend_handles_labels(), loc="upper right", bbox_to_anchor=(.99, .99),
+               ncol=2, frameon=False, columnspacing=1.2, fontsize=10)
+    fig.text(.027, .03, "65,536 Overworld chunks   /   7 workers   /   32 in flight   /   "
+             "16 GiB ParallelGC   /   Compact headers enabled for both engines.", color=INK_SECONDARY, fontsize=9)
+    fig.tight_layout(rect=(.01, .075, .995, .90), w_pad=2)
+    fig.savefig(path, dpi=150)
+    plt.close(fig)
+
+
+def plot_orion510_sustained(path, tag="final", tile=32, finding=92):
+    chunks = (16 * tile) ** 2
+    progress = _orion510_rows("progress")
+    pauses = _orion510_rows("gc")
+    pairs = [r for r in _orion510_rows("pairs")
+             if r["base"].startswith(f"{tag}_t{tile}_") and r["build"] == "release"]
+    if not pairs:
+        return
+    fig, (speed, heap) = plt.subplots(1, 2, figsize=(12, 4.8))
+    for ax in (speed, heap):
+        _orion510_axes(ax)
+    for i, pair in enumerate(pairs):
+        for arm, name, color in (("base", "5.9", SERIES[1]), ("candidate", "5.10", SERIES[0])):
+            key = pair[arm]
+            steps = [r for r in progress if r["label"] == key]
+            # Exclude the partial final interval, whose denominator is much smaller.
+            batch = int(steps[0]["completed"])
+            steps = [r for r in steps if int(r["completed"]) % batch == 0]
+            style = ("-", "--", ":", "-.")[i % 4]
+            label = f"Orion {name}, pair {i + 1}"
+            speed.plot([int(r["completed"]) for r in steps],
+                       [1_000 * batch / int(r["interval_ms"]) for r in steps],
+                       color=color, ls=style, lw=1.3, alpha=.88, label=label)
+            full = [r for r in pauses if r["label"] == key and r["kind"] == "Full"]
+            heap.plot([int(r["elapsed_ms"]) / 1_000 for r in full],
+                      [int(r["after_mib"]) / 1024 for r in full],
+                      color=color, ls=style, lw=1.3, marker="o", markersize=4.5)
+    speed.set(xlabel="Completed chunks", ylabel="Chunks per second", xlim=(0, chunks))
+    speed.xaxis.set_major_locator(mticker.MaxNLocator(5))
+    speed.xaxis.set_major_formatter(mticker.StrMethodFormatter("{x:,.0f}"))
+    speed.set_title(f"Throughput per {batch:,} completed chunks", loc="left", fontsize=11, pad=12)
+    heap.set_title("Heap in use after each full GC", loc="left", fontsize=11, pad=12)
+    heap.set(xlabel="Seconds since generation started", ylabel="GiB", xlim=(0, None), ylim=(0, None))
+    heap.xaxis.set_major_formatter(mticker.StrMethodFormatter("{x:,.0f}"))
+    fig.suptitle(f"#{finding}   Sustained generation at {chunks:,} chunks", x=.027, y=.98, ha="left", fontsize=14)
+    fig.legend(*speed.get_legend_handles_labels(), ncol=2, loc="upper right",
+               bbox_to_anchor=(.99, 1), fontsize=8.8, frameon=False, columnspacing=1.2)
+    fig.text(.027, .028, "Minecraft 26.3   /   16 GiB ParallelGC   /   Each line is one JVM. "
+             "Startup and the partial last interval are excluded. Heap readings include the whole JVM.",
+             fontsize=8.5, color=INK_SECONDARY)
+    fig.tight_layout(rect=(.01, .083, .99, .855), w_pad=2)
+    fig.savefig(path, dpi=150)
+    plt.close(fig)
+
+
 def main():
     rows = load_rows()
     plot_percentiles(rows, HERE / "mspc_percentiles.png")
@@ -2127,6 +2731,22 @@ def main():
     plot_orion59(HERE / "orion59_ladder.png", HERE / "orion59_profile.png", HERE / "orion59_throughput.png")
     plot_orion_v5_evolution(HERE / "orion_v5_evolution.png")
     plot_profile88(HERE / "profile88_throughput_cpu.png", HERE / "profile88_stage_budget.png")
+
+    plot_orion510_pressure(HERE / "orion510_pressure.png")
+    plot_orion510_terrain(HERE / "orion510_terrain.png")
+    plot_orion510_sweep(HERE / "orion510_sweep.png")
+    plot_orion510_allocations(HERE / "orion510_allocations.png")
+    plot_orion510_release(HERE / "orion510_release.png")
+    plot_orion510_sustained(HERE / "orion510_sustained.png")
+    plot_orion510_sustained(HERE / "orion510_million.png", tag="distance", tile=64, finding=96)
+    plot_orion510_tickets(HERE / "orion510_tickets.png")
+    plot_orion510_tickets(HERE / "orion510_retention.png", release=True)
+    plot_orion510_admission(HERE / "orion510_admission.png")
+    plot_orion510_versions(HERE / "orion510_versions.png")
+    plot_orion510_headers(HERE / "orion510_headers.png")
+    plot_orion510_edge_light(HERE / "orion510_edge_light.png")
+    plot_orion510_boundary(HERE / "orion510_boundary.png")
+    plot_orion510_threshold(HERE / "orion510_threshold.png")
 
     print(f"Wrote charts to {HERE}")
 

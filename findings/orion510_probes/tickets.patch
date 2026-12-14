@@ -1,0 +1,89 @@
+diff --git a/src/main/java/io/github/eath1283/worldgend/HolderCensus.java b/src/main/java/io/github/eath1283/worldgend/HolderCensus.java
+new file mode 100644
+--- /dev/null
++++ b/src/main/java/io/github/eath1283/worldgend/HolderCensus.java
+@@ -0,0 +1,73 @@
++package io.github.eath1283.worldgend;
++
++import java.io.IOException;
++import java.io.PrintWriter;
++import java.lang.reflect.Field;
++import java.lang.reflect.Method;
++import java.nio.file.Files;
++import java.nio.file.Path;
++import java.util.Collection;
++import java.util.Map;
++
++final class HolderCensus {
++    private static Object field(Class<?> type, Object instance, String name) throws ReflectiveOperationException {
++        Field f = type.getDeclaredField(name);
++        f.setAccessible(true);
++        return f.get(instance);
++    }
++
++    private static String name(Object type) throws ReflectiveOperationException {
++        for (Field f : type.getClass().getFields()) {
++            if (f.getType() == type.getClass() && f.get(null) == type) return f.getName();
++        }
++        throw new IllegalArgumentException("Unknown ticket type " + type);
++    }
++
++    private static void write(PrintWriter out, String source, Object pos, Object kind, Object level, Object load) {
++        long packed = (Long)pos;
++        out.println(source + "," + (int)packed + "," + (int)(packed >>> 32) + "," + kind + "," + level + "," + load);
++    }
++
++    static void capture(Object chunks, String histogram) throws ReflectiveOperationException, IOException {
++        ClassLoader loader = chunks.getClass().getClassLoader();
++        String pkg = "net.minecraft.server.level.";
++        Class<?> levels = loader.loadClass(pkg + "ChunkLevel");
++        Class<?> map = loader.loadClass(pkg + "ChunkMap");
++        Class<?> storage = loader.loadClass("net.minecraft.world.level.TicketStorage");
++        Class<?> ticket = loader.loadClass(pkg + "Ticket");
++        Method getType = ticket.getMethod("getType");
++        Method ticketLevel = ticket.getMethod("getTicketLevel");
++        Method doesLoad = loader.loadClass(pkg + "TicketType").getMethod("doesLoad");
++        Method holderLevel = loader.loadClass(pkg + "ChunkHolder").getMethod("getTicketLevel");
++        Method getChunk = loader.loadClass(pkg + "GenerationChunkHolder").getMethod("getLatestChunk");
++        Object manager = field(map, chunks, "ticketStorage");
++        Map<?, ?> tickets = (Map<?, ?>)field(storage, manager, "tickets");
++        Path dest = Path.of(histogram).resolveSibling("holders.csv");
++        try (PrintWriter out = new PrintWriter(Files.newBufferedWriter(dest))) {
++            out.println("source,x,z,kind,level,loads");
++            for (String key : new String[]{"MAX_LEVEL", "FULL_CHUNK_LEVEL"}) {
++                out.println("limit,,," + key + "," + field(levels, null, key) + ",");
++            }
++            for (String key : new String[]{"toDrop", "unloadQueue"}) {
++                Collection<?> queue = (Collection<?>)field(map, chunks, key);
++                out.println("backlog,,," + key + "," + queue.size() + ",");
++            }
++            for (var entry : tickets.entrySet()) {
++                for (Object t : (Iterable<?>)entry.getValue()) {
++                    Object type = getType.invoke(t);
++                    write(out, "ticket", entry.getKey(), name(type), ticketLevel.invoke(t), doesLoad.invoke(type));
++                }
++            }
++            for (String key : new String[]{"updatingChunkMap", "visibleChunkMap", "pendingUnloads"}) {
++                Map<?, ?> holders = (Map<?, ?>)field(map, chunks, key);
++                for (var entry : holders.entrySet()) {
++                    Object holder = entry.getValue();
++                    Object chunk = getChunk.invoke(holder);
++                    String kind = chunk == null ? "empty" : chunk.getClass().getSimpleName();
++                    write(out, key, entry.getKey(), kind, holderLevel.invoke(holder), "");
++                }
++            }
++            if (out.checkError()) throw new IOException("Failed to write " + dest);
++        }
++    }
++}
+diff --git a/src/main/kotlin/io/github/eath1283/worldgend/HeadlessWorldgen.kt b/src/main/kotlin/io/github/eath1283/worldgend/HeadlessWorldgen.kt
+--- a/src/main/kotlin/io/github/eath1283/worldgend/HeadlessWorldgen.kt
++++ b/src/main/kotlin/io/github/eath1283/worldgend/HeadlessWorldgen.kt
+@@ -1024,6 +1024,7 @@
+         )
+         println("Done: ${result.ok} chunks generated, ${result.failed} failed in ${totalMs}ms (fill=${fillMs}ms, flush=${flushMs}ms).")
+         if (histogramPath != null) checkNotNull(workerStats).histogram(histogramPath, dedicatedServer)
++        if (histogramPath != null) HolderCensus.capture(chunkMapForStall, histogramPath)
+         saveWorldIfRequested()
+         return
+     }

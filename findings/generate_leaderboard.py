@@ -12,6 +12,7 @@ from pathlib import Path
 HERE = Path(__file__).parent
 
 ENGINE_COLORS = {
+    "Orion v5.10": "#b6a1ec",
     "Orion v5.9": "#e0662f",
     "Orion v5.8": "#1baf7a",
     "Orion v5.7": "#2a78d6",
@@ -38,14 +39,10 @@ ENGINE_COLORS = {
 }
 
 DISCLAIMER = (
-    "This is not a rigorous ranking and isn't trying to be one. Rows come from different "
-    "sessions, different box states, and (for two of them) a genuinely different chunk count "
-    "and scale entirely — scientific-findings-1-40.md #16/#17 already put this box's own "
-    "run-to-run noise at ~9%, and #32 exists specifically because block-sequential comparisons "
-    "like most of this table can't be trusted at face value. Treat this as a highlight reel, "
-    "not a leaderboard you'd cite in a paper. The rigorous version, with all the caveats "
-    "intact, is scientific-findings-1-40.md #1-#35 and its unhinged sibling "
-    "cursed-scientific-advancements.md."
+    "Runs span different machines, Minecraft versions, workloads and settings. "
+    "Earlier runs on this host varied by about 9% (#16, #17, #32). "
+    "Filter by chunk count and search final_t16_ for the matched 65,536-chunk "
+    "Minecraft 26.3 runs in #92. Use the paired results in orion510_pairs.csv to compare versions."
 )
 
 
@@ -59,7 +56,8 @@ def load_entries():
         entries.append({
             "engine": r["engine"],
             "run": r["run_label"],
-            "msPerChunk": round(total_ms / chunks, 2),
+            "msPerChunk": total_ms / chunks,
+            "chunksPerSecond": 1000 * chunks / total_ms,
             "totalMs": total_ms,
             "chunks": chunks,
             "finding": r["finding"],
@@ -73,11 +71,14 @@ def render(entries):
     colors_json = json.dumps(ENGINE_COLORS)
     engines = sorted({e["engine"] for e in entries})
     engine_options = "\n".join(f'<option value="{e}">{e}</option>' for e in engines)
+    sizes = sorted({e["chunks"] for e in entries})
+    size_options = "\n".join(f'<option value="{n}">{n:,}</option>' for n in sizes)
 
     return f"""<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
 <title>WorldgenD Leaderboard</title>
 <style>
   :root {{
@@ -97,7 +98,7 @@ def render(entries):
     font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
     padding: 32px 20px 64px;
   }}
-  .wrap {{ max-width: 880px; margin: 0 auto; }}
+  .wrap {{ max-width: 980px; margin: 0 auto; overflow-x: auto; }}
   h1 {{ font-size: 1.5rem; margin: 0 0 4px; }}
   .subtitle {{ color: var(--ink-secondary); font-size: 0.95rem; margin: 0 0 20px; }}
   .disclaimer {{
@@ -134,7 +135,7 @@ def render(entries):
 <body>
 <div class="wrap">
   <h1>The WorldgenD Leaderboard</h1>
-  <p class="subtitle">Every scheduler this project has shipped, plus real Paper/Leaf/Leaf-crack, ranked by effective MSPC (total_ms / chunks). One row per individual run — nothing here is averaged.</p>
+  <p class="subtitle">Each row is one run. Lower effective milliseconds per chunk (eMSPC) and higher chunks per second are faster. Orion 5.10 rates include the C1GC drain and exclude the final world save.</p>
   <div class="disclaimer">{DISCLAIMER}</div>
   <div class="controls">
     <label for="engineFilter">Engine:</label>
@@ -142,13 +143,21 @@ def render(entries):
       <option value="">All</option>
       {engine_options}
     </select>
-    <input id="search" type="search" placeholder="Filter run label…">
+    <label for="sizeFilter">Chunks</label>
+    <select id="sizeFilter">
+      <option value="">All</option>
+      {size_options}
+    </select>
+    <input id="search" type="search" aria-label="Run label" placeholder="Filter run label…">
+    <output id="count" aria-live="polite"></output>
   </div>
   <table id="board">
     <thead>
       <tr>
         <th>#</th>
-        <th data-key="msPerChunk">ms/chunk<span class="arrow"></span></th>
+        <th data-key="msPerChunk">eMSPC<span class="arrow"></span></th>
+        <th data-key="chunksPerSecond">Chunks/s<span class="arrow"></span></th>
+        <th data-key="totalMs">Seconds<span class="arrow"></span></th>
         <th data-key="engine">Engine<span class="arrow"></span></th>
         <th data-key="run">Run<span class="arrow"></span></th>
         <th data-key="finding">Finding<span class="arrow"></span></th>
@@ -165,8 +174,11 @@ let sortKey = "msPerChunk", sortDir = 1;
 
 function render() {{
   const engine = document.getElementById("engineFilter").value;
+  const size = Number(document.getElementById("sizeFilter").value);
   const q = document.getElementById("search").value.toLowerCase();
-  let rows = DATA.filter(r => (!engine || r.engine === engine) && r.run.toLowerCase().includes(q));
+  let rows = DATA.filter(r => (!engine || r.engine === engine) && (!size || r.chunks === size) &&
+                              r.run.toLowerCase().includes(q));
+  document.getElementById("count").textContent = rows.length + (rows.length === 1 ? " run" : " runs");
   rows.sort((a, b) => {{
     const av = a[sortKey], bv = b[sortKey];
     if (typeof av === "number") return (av - bv) * sortDir;
@@ -176,7 +188,9 @@ function render() {{
   tbody.innerHTML = rows.map((r, i) => `
     <tr>
       <td class="rank">${{i + 1}}</td>
-      <td class="mspc">${{r.msPerChunk.toFixed(2)}}</td>
+      <td class="mspc">${{r.msPerChunk.toFixed(3)}}</td>
+      <td class="mspc">${{r.chunksPerSecond.toFixed(2)}}</td>
+      <td class="mspc">${{(r.totalMs / 1000).toFixed(3)}}</td>
       <td><span class="chip" style="background:${{COLORS[r.engine] || "#ccc"}}">${{r.engine}}</span></td>
       <td>${{r.run}} <span style="color:var(--ink-muted)">(${{r.chunks}} chunks)</span></td>
       <td class="finding">${{r.finding}}</td>
@@ -190,11 +204,12 @@ function render() {{
 document.querySelectorAll("th[data-key]").forEach(th => {{
   th.addEventListener("click", () => {{
     const key = th.dataset.key;
-    if (key === sortKey) sortDir *= -1; else {{ sortKey = key; sortDir = 1; }}
+    if (key === sortKey) sortDir *= -1; else {{ sortKey = key; sortDir = key === "chunksPerSecond" ? -1 : 1; }}
     render();
   }});
 }});
 document.getElementById("engineFilter").addEventListener("change", render);
+document.getElementById("sizeFilter").addEventListener("change", render);
 document.getElementById("search").addEventListener("input", render);
 render();
 </script>

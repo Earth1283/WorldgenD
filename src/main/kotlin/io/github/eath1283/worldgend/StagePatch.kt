@@ -38,7 +38,7 @@ object StagePatch {
     private val surfaceVerify = System.getProperty("orion.stage.surfaceVerify") == "true"
 
     private fun enabled(name: String): Boolean =
-        System.getProperty("orion.stage.$name")?.toBoolean() ?: (System.getProperty("scheduler") == "orion5.9")
+        System.getProperty("orion.stage.$name")?.toBoolean() ?: Orion5Profile.current.v59
 
     private val patches: Map<String, List<Pair<String, (CtClass) -> Boolean>>> = mapOf(
         NOISE_CHUNK to listOf("biomeFlat" to ::patchClimateSampler),

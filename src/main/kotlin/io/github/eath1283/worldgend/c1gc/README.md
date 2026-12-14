@@ -9,12 +9,11 @@ watched it either OOM outright or grind itself into GC purgatory depending on th
 gave it. Nothing was wrong with generation. Nothing was wrong with the scheduler. The bug was
 that WorldgenD was never taught that a chunk, once generated, is allowed to stop existing.
 
-Every chunk `getChunkFuture(..., true)` ever hands back gets a permanent
-`TicketType.UNKNOWN` ticket and sits in `ChunkMap`'s holder map for the rest of the JVM's
-life. At smoke-test scale (6,400 chunks) this is a rounding error. At 65,536 chunks it is a
-heap that only ever grows, monitored by a garbage collector doing an increasingly heroic and
-increasingly pointless job, because none of the garbage it's hunting for is actually garbage.
-The chunks are alive. They are just alive for no reason.
+When `getChunkFuture(..., true)` requests a chunk, Minecraft adds a
+`TicketType.UNKNOWN` ticket. A ticking server ages these tickets. The
+headless generation loop skips the ordinary tick, so the tickets can keep
+chunks reachable from `ChunkMap` for the rest of the job. A full GC cannot
+free an object if the server still holds a reference to it.
 
 C1GC is not a JIT trick, not a new GC algorithm, and not a lie about what "garbage collected"
 means. It is a bouncer standing at the door of `ChunkMap`, and its only job is convincing
@@ -24,9 +23,7 @@ Java's real garbage collector that some of these chunks are, in fact, allowed to
 
 ```
 ACTIVE ---> QUARANTINED ---> COLLECTIBLE ---> DETACHED ---> PERSISTED
- (born)      (suspected)       (proven)        (exhaled)      (immortalized,
-                                                                on a disk,
-                                                                as NBT)
+             (past frontier)   (processed)     (snapshot)     (write complete)
 ```
 
 **ACTIVE.** The chunk is alive, resented by nobody, possibly still load-bearing for a
@@ -38,27 +35,22 @@ math, plus a margin because trust is earned) columns behind the leading edge of 
 Nobody *should* need it anymore. This is a heuristic, not a proof, and C1GC is very clear with
 itself about the difference — which is why nothing gets thrown away yet.
 
-**COLLECTIBLE.** The proof. Ticket revoked. `DistanceManager` updates drained until it stops
-finding work. Every POI section this chunk owns, flushed and removed from
-`PoiManager`'s own storage map (which, left to vanilla, never removes anything — SectionStorage
-only flushes dirty entries, forever, into a map that only grows). After this step, nothing left
-in vanilla's own live object graph can reach this chunk, mutate it, or ask it a question. This
-is the one state transition in this whole file that's actually a legal argument, not a vibe.
+**COLLECTIBLE.** Orion flushes the chunk's POI data and requests removal of
+its `FULL` generation ticket. In each batch it runs a bounded loop of distance-manager
+updates, processes unloads and clears the chunk's POI entries. C1GC still holds
+the chunk in the pending batch while taking its snapshot.
 
-**DETACHED.** `SerializableChunkData.copyOf(level, chunk)` — a single real Mojang method,
-found the hard way (`javap -c` on the actual server jar, not guessed from Stack Overflow) — walks
-the live `ChunkAccess`'s sections, heightmaps, block entities, and structure data into an
-immutable Java `record`. That record holds no reference back to the thing it came from. The
-instant this call returns, C1GC drops its own reference to the heavy object, and for the first
-time since this chunk was born, nothing anywhere is stopping the JVM's own collector from doing
-its actual job. This is the whole point of the exercise. Everything before this state was
-plumbing; this line is the collection.
+**DETACHED.** Minecraft's `SerializableChunkData.copyOf(level, chunk)` makes
+the snapshot used by the encoder. The asynchronous job receives the record and
+position. Orion clears the pending batch after submitting all its snapshots.
+Other server objects can still hold references. The lifecycle counters track
+Orion's work. They cannot tell us when the JVM reclaimed any particular chunk.
 
-**PERSISTED.** The compact record's NBT bytes reach a real `.mca` region file, through real
-vanilla machinery (`ChunkMap.write(ChunkPos, CompoundTag)`, inherited from
-`SimpleRegionStorage`, dispatched into vanilla's own `IOWorker`/`RegionFileStorage`). Not a
-bespoke format. Not a debug dump. The exact bytes a real, unmodified, ticking Paper server would
-have written, had it ever bothered to tick.
+**PERSISTED.** The write future completes through Minecraft's
+`ChunkMap.write(ChunkPos, CompoundTag)`, inherited from `SimpleRegionStorage`
+and dispatched to `IOWorker` and `RegionFileStorage`. This records completion
+of a region write. Findings #93 and #95 check the contents and reloads
+of exported worlds separately.
 
 A chunk may only advance one state at a time, in this exact order, or the transition table in
 `ChunkLifecycle.kt` throws. This project has learned the hard way (many times over, see
@@ -81,21 +73,24 @@ workers doing the CPU-bound NBT encode *before* handing off to that real `IOWork
 serializing a chunk's data doesn't have to fight Orion's own generation threads for a slot on
 the shared `ForkJoinPool` they both, until now, were quietly sharing.
 
-## The ring, and why it's allowed to make you wait
+## How the queues apply backpressure
 
-The "ring buffer" is an `ArrayBlockingQueue`, which is a ring buffer with paperwork: bounded
-capacity, thread-safe, and — this part matters — it *blocks*. Feeding it is a
-`ThreadPoolExecutor` that starts with one dedicated IO thread and grows, elastically, up to
-`orion.c1gc.maxIoWorkers` additional ones, but only once the queue is actually full. If disk
-throughput ever falls behind generation throughput hard enough to fill the queue *and* max out
-every IO worker, `CallerRunsPolicy` kicks in: whatever thread just finished generating a chunk
-gets handed the persistence job itself, synchronously, as a personal favor.
+The frontier ring delays reclamation behind the 12-column safety margin. The I/O queue
+holds detached snapshots. Both use `orion.c1gc.ringCapacity` (512 by default). The encoder
+pool starts with one thread and can grow to `orion.c1gc.maxIoWorkers` (four by default).
+The separate write gate limits the number of encodes and submitted writes waiting for
+completion. Its default is 512 permits.
 
-This is real backpressure, not a suggestion. Heap stays bounded because the number of
-"detached but not yet persisted" chunks in flight is capped by the ring's capacity, full stop —
-not by however fast a spinning disk feels like going that day. A slow disk makes Orion
-generate more slowly. It does not make Orion generate itself into an OOM. That trade was
-the entire point.
+When the I/O queue and all encoders are busy, `SnapshotHandoff` holds the remainder of
+the current batch, up to 64 snapshots. New target admissions pause. The poller keeps
+serving Minecraft tasks and tries to enqueue the waiting snapshots without blocking.
+It takes another batch only after those snapshots fit. The result reports the cumulative
+`deferredSnapshots` and the high-water mark `peakDeferredSnapshots`. Once all targets finish
+and the poller has joined, the final flush can wait for queue capacity.
+
+The old `CallerRunsPolicy` could block the poller on a write permit. A vanilla save on
+the same I/O lane can depend on a worldgen worker that needs the poller to answer a
+chunk request. See #94 for the stall and the saturated-queue tests.
 
 ## The bill vanilla was actually sending us
 
@@ -105,8 +100,8 @@ that chunk's ticket. A JFR profile at champion scale said otherwise: that one ca
 **~40% of all CPU time**, more than actual worldgen. Vanilla doesn't need to hear about a ticket
 removal the instant it happens — the graph keeps its own pending-update state regardless of how
 many mutations pile up before the next settle. So C1GC now removes tickets one at a time (cheap)
-but only settles the graph and calls `processUnloads()` once every `BATCH_SIZE` (64) chunks. Same
-correctness proof, paid for in bulk instead of retail. Post-fix profile: 0.7%.
+and settles the graph and calls `processUnloads()` once per batch of up to
+`BATCH_SIZE` (64) chunks. The profile after batching attributed 0.7% to this work.
 
 ## v5.5: collect when there's pressure, on the right thread, with a cheaper codec
 
@@ -143,13 +138,50 @@ the same 16-chunk admission window, this completed in 519.6s with 28 full GCs to
 trigger reduced old-generation occupancy at arming, but the end of the run still had
 repeated allocation-failure full GCs. This is a mitigation, not a complete GC fix.
 
-## What C1GC is explicitly not trying to do
+## v5.10 and the first drain
 
-Make worldgen faster. It won't, and if a benchmark run ever claims it did, don't believe it —
-go find the actual explanation, the way this project always has. C1GC's only promise is that a
-sustained run at any tile size spends a bounded amount of heap on chunks that have already done
-their job, so a small heap and a big task can coexist without one of them losing catastrophically
-to the other at 3 in the morning while everyone's asleep.
+With the 26.3 terrain pipeline, v5.10 starts reclamation immediately once the request
+covers at least 36,864 chunks in the Overworld (tile 12), 57,600 in the Nether
+(tile 15) or 82,944 in the End (tile 18). Finding #94 used 16 GiB ParallelGC.
+Smaller jobs and the legacy pipeline keep the 30% threshold.
+`-Dorion.c1gc.pressure` overrides that choice. Immediate reclamation only changes when
+the poll thread can start emptying the backlog. The 12-column retention rule still applies.
+See [finding #90](../../../../../../../../scientific-findings-81-120.md) for the
+pause that triggered the investigation.
+
+The result line includes `armedAtCompletion`, `peakBacklog` and `peakOldGenUsedMb`.
+Backlog counts eligible chunks waiting for the poll thread after leaving the ring. Old-gen
+occupancy is sampled every 64 completions, including after arming, and includes garbage that
+has not been collected yet. `peakPendingWrites` counts the separate I/O permits.
+
+On all versions with C1GC, a write holds its permit through the completion callback.
+After the I/O producers stop, flush acquires every permit and checks the persisted count.
+It propagates the first callback failure, including errors from the lifecycle tracker.
+If final world saving is enabled, the server also waits for the point-of-interest storage
+barrier on each level after saving chunks. This last step is outside the generation timer.
+
+## What C1GC bounds
+
+The retention radius and the bounded queues limit how many completed chunks we keep
+in memory once reclamation starts. Other state, such as the lifecycle tracker, still
+grows with the requested square. Reclamation costs CPU and disk bandwidth. Starting
+it early can reduce wall time by overlapping writes with generation when the job
+would otherwise build a backlog. A small job can finish faster without any eviction.
+Findings #90 and #94 measure both effects.
+
+At 1,048,576 targets in Minecraft 26.3, 5.10 persisted 1,036,288 chunks in
+each timed run. Heap occupancy immediately after full collections still
+reached 9,859 and 9,921 MiB on a 16 GiB heap. Allow for the memory held
+by the rest of the server when selecting a world size. Finding #96 compares
+the progress and memory readings at this scale.
+
+In 26.3, removing the level-33 `FULL` ticket leaves tickets for other
+statuses intact. During structure placement, cat variant selection can
+request `STRUCTURE_REFERENCES` through the server chunk cache. A level-36
+ticket for that lookup can keep a 17 by 17 square of holders loaded.
+Finding #96 reconstructs the remaining map from the ticket coordinates.
+The removal experiment there runs only on a separate diagnostic build
+after all generation and C1GC writes finish.
 
 ## Known simplifications (said out loud, not buried)
 

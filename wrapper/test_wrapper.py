@@ -70,12 +70,15 @@ class WrapperTest(unittest.TestCase):
             "jvm-arg=-Xms12g", "jvm-arg=-XX:+AlwaysPreTouch", "jvm-arg=-Dlabel=with spaces",
         ])
 
-    def test_minecraft_263_and_orion_59_one_shot(self):
-        r = self.wrap("--mc-version", "26.3", "--scheduler", "orion5.9", "--size", "16")
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(json.loads(r.stdout)["config"]["mc_version"], "26.3")
-        self.assertIn("version=26.3", (self.home / "args.txt").read_text().split())
-        self.assertIn("scheduler=orion5.9", (self.home / "args.txt").read_text().split())
+    def test_minecraft_263_one_shot(self):
+        for scheduler in ("orion5.9", "orion5.10"):
+            with self.subTest(scheduler=scheduler):
+                r = self.wrap("--mc-version", "26.3", "--scheduler", scheduler, "--size", "16")
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertEqual(json.loads(r.stdout)["config"]["mc_version"], "26.3")
+                args = (self.home / "args.txt").read_text().split()
+                self.assertIn("version=26.3", args)
+                self.assertIn("scheduler=" + scheduler, args)
 
     def test_bad_scheduler_and_seed(self):
         self.assertEqual(self.wrap("--run", "--scheduler", "nope").returncode, 2)
@@ -124,6 +127,46 @@ class WrapperTest(unittest.TestCase):
                       "gc=parallel", "pretouch=true", "save=off", "jvm-arg=-Dorion.maxinflight=32"):
             self.assertIn(value, args)
         self.assertEqual(args[-1], "jvm-arg=-Dcustom=last")
+
+    def test_orion510_inherits_the_configurable_benchmark_settings(self):
+        base = tomllib.loads(self.wrap("--preset", "orion59-65k", "--dump-config").stdout)
+        new = tomllib.loads(self.wrap("--preset", "orion510-65k", "--dump-config").stdout)
+        self.assertEqual(new, dict(base, scheduler="orion5.10"))
+        run = self.wrap("--session", stdin="run preset=orion510-65k size=16\nquit\n")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        args = (self.home / "args.txt").read_text().splitlines()
+        for value in ("scheduler=orion5.10", "version=26.3", "size=16", "jvm-arg=-Dorion.maxinflight=32"):
+            self.assertIn(value, args)
+        self.assertEqual(self.wrap("--preset", "missing").returncode, 2)
+
+    def test_worker_vm_header_switch(self):
+        # -version stops the real worker JVM before it tries to load the server.
+        servers = self.home / "servers"
+        servers.mkdir(parents=True)
+        (servers / "mojang-26-3-server.jar").touch()
+        on, off = "-XX:+UseCompactObjectHeaders", "-XX:-UseCompactObjectHeaders"
+        cases = [
+            ("orion5.10", "parallel", None, [on]),
+            ("orion5.10", "parallel", off, [off]),
+            ("orion5.10", "parallel", on, [on]),
+            ("orion5.10", "g1", None, []),
+            ("orion5.9", "parallel", None, []),
+        ]
+        for scheduler, gc, override, expected in cases:
+            with self.subTest(scheduler=scheduler, gc=gc, override=override):
+                args = ["java", "-cp", str(JAR.resolve()), "Main", "run", "version=26.3",
+                        "scheduler=" + scheduler, "gc=" + gc, "heap=1", "save=off",
+                        "jvm-arg=-Xlog:arguments=trace"]
+                if override:
+                    args.append("jvm-arg=" + override)
+                result = subprocess.run([*args, "jvm-arg=-version"], cwd=self.dir,
+                                        env=dict(os.environ, WORLDGEND_HOME=str(self.home)),
+                                        text=True, capture_output=True, timeout=20)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                log = (self.home / "last-run.log").read_text()
+                line, = [s for s in log.splitlines() if "jvm_args:" in s]
+                self.assertIn("-Dscheduler=" + scheduler, line)
+                self.assertEqual([flag for flag in line.split() if flag in (on, off)], expected)
 
     def test_mosaic_control_reports_throughput(self):
         r = self.wrap("--scheduler=mosaic", "--gc=g1", "--pretouch")

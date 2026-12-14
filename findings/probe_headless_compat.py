@@ -46,13 +46,58 @@ def wait_for_file(command, work, marker, timeout, crash=None):
             stop(process)
 
 
-def reload_world(jar, world, work, options):
+def load_targets(process, work, options, targets, deadline, *, frozen_square=False):
+    """Confirm that the running server can load the selected chunks together."""
+    def send(line):
+        process.stdin.write(line + '\n')
+        process.stdin.flush()
+
+    level = f'execute in minecraft:{options.dimension}'
+    blocks = [(16 * x + 8, 16 * z + 8) for x, z in targets]
+    stdout = work / 'stdout.log'
+    offset = stdout.stat().st_size
+    if frozen_square:
+        x0, z0 = min(targets)
+        side = max(targets)[0] - x0 + 1
+        if not 1 <= side <= 16 or set(targets) != {
+                (x0 + i, z0 + j) for i in range(side) for j in range(side)}:
+            raise ValueError('Expected one square of at most 256 chunks')
+        send('tick freeze')
+        send(f'{level} run forceload add {16 * x0} {16 * z0} {16 * (x0 + side) - 1} {16 * (z0 + side) - 1}')
+    else:
+        for x, z in blocks:
+            send(f'{level} run forceload add {x} {z}')
+    conditions = ''.join(f' if loaded {x} 64 {z}' for x, z in blocks)
+    # The seed is printed only after every condition succeeds. Boot normally
+    # visits spawn, which can be millions of blocks away from these targets.
+    while time.monotonic() < deadline:
+        send(f'{level}{conditions} run seed')
+        time.sleep(0.25)
+        with stdout.open('rb') as stream:
+            stream.seek(offset)
+            log = stream.read().decode(errors='replace')
+        result = re.search(r'\bSeed: \[?(-?\d+)', log)
+        if result:
+            if int(result[1]) != options.seed:
+                raise RuntimeError('Unexpected seed on vanilla reload')
+            if frozen_square and 'frozen' not in log.lower():
+                raise RuntimeError('Vanilla did not confirm tick freeze')
+            send(f'{level} run forceload remove all')
+            return
+        if process.poll() is not None or 'Unknown or incomplete command' in log:
+            raise RuntimeError(f'Vanilla reload failed at {targets}, see {work / "stdout.log"}')
+    raise TimeoutError(f'Could not load {targets}, see {work / "stdout.log"}')
+
+
+def reload_world(jar, world, work, options, targets=(), *, frozen_square=False):
     work.mkdir()
-    shutil.copytree(world, work / 'headless')
+    if world is not None:
+        shutil.copytree(world, work / 'headless')
+    seed = f'level-seed={options.seed}\n' if world is None else ''
     (work / 'eula.txt').write_text('eula=true\n')
     (work / 'server.properties').write_text(
         'server-ip=127.0.0.1\nserver-port=0\nonline-mode=false\n'
-        'level-name=headless\nview-distance=2\nsimulation-distance=2\n')
+        'level-name=headless\nview-distance=2\nsimulation-distance=2\n' + seed)
     command = ['java', '-Xms1g', f'-Xmx{options.heap}', '-XX:+UseParallelGC',
                f'-Dmax.bg.threads={options.workers}', '-jar', str(jar), '--nogui']
     (work / 'command.json').write_text(json.dumps(command, indent=2) + '\n')
@@ -64,6 +109,8 @@ def reload_world(jar, world, work, options):
             while time.monotonic() < deadline:
                 text = (work / 'stdout.log').read_text(errors='replace')
                 if 'Done (' in text and 'For help, type' in text:
+                    if targets:
+                        load_targets(process, work, options, targets, deadline, frozen_square=frozen_square)
                     process.stdin.write('stop\n')
                     process.stdin.flush()
                     process.wait(timeout=45)
@@ -171,7 +218,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--version', default='26.3')
-    parser.add_argument('--scheduler', choices=['mosaic', 'orion5', 'orion5.9'], default='orion5')
+    parser.add_argument('--scheduler', choices=['mosaic', 'orion5', 'orion5.9', 'orion5.10'], default='orion5')
     parser.add_argument('--tile', type=int, default=1)
     parser.add_argument('--workers', type=int, default=2)
     parser.add_argument('--heap', default='4g')

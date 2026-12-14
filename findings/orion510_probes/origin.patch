@@ -1,0 +1,216 @@
+diff --git a/src/main/java/io/github/eath1283/worldgend/HolderCensus.java b/src/main/java/io/github/eath1283/worldgend/HolderCensus.java
+new file mode 100644
+--- /dev/null
++++ b/src/main/java/io/github/eath1283/worldgend/HolderCensus.java
+@@ -0,0 +1,122 @@
++package io.github.eath1283.worldgend;
++
++import java.io.IOException;
++import java.io.PrintWriter;
++import java.lang.reflect.Field;
++import java.lang.reflect.Method;
++import java.nio.file.Files;
++import java.nio.file.Path;
++import java.util.Collection;
++import java.util.Map;
++
++final class HolderCensus {
++    private static Object field(Class<?> type, Object instance, String name) throws ReflectiveOperationException {
++        Field f = type.getDeclaredField(name);
++        f.setAccessible(true);
++        return f.get(instance);
++    }
++
++    private static String name(Object type) throws ReflectiveOperationException {
++        for (Field f : type.getClass().getFields()) {
++            if (f.getType() == type.getClass() && f.get(null) == type) return f.getName();
++        }
++        throw new IllegalArgumentException("Unknown ticket type " + type);
++    }
++
++    private static void write(PrintWriter out, String source, Object pos, Object kind, Object level, Object load) {
++        long packed = (Long)pos;
++        out.println(source + "," + (int)packed + "," + (int)(packed >>> 32) + "," + kind + "," + level + "," + load);
++    }
++
++    static void capture(Object chunks, String histogram) throws ReflectiveOperationException, IOException {
++        ClassLoader loader = chunks.getClass().getClassLoader();
++        String pkg = "net.minecraft.server.level.";
++        Class<?> levels = loader.loadClass(pkg + "ChunkLevel");
++        Class<?> map = loader.loadClass(pkg + "ChunkMap");
++        Class<?> storage = loader.loadClass("net.minecraft.world.level.TicketStorage");
++        Class<?> ticket = loader.loadClass(pkg + "Ticket");
++        Method getType = ticket.getMethod("getType");
++        Method ticketLevel = ticket.getMethod("getTicketLevel");
++        Method doesLoad = loader.loadClass(pkg + "TicketType").getMethod("doesLoad");
++        Method holderLevel = loader.loadClass(pkg + "ChunkHolder").getMethod("getTicketLevel");
++        Method getChunk = loader.loadClass(pkg + "GenerationChunkHolder").getMethod("getLatestChunk");
++        Object manager = field(map, chunks, "ticketStorage");
++        Map<?, ?> tickets = (Map<?, ?>)field(storage, manager, "tickets");
++        Path dest = Path.of(histogram).resolveSibling(Path.of(histogram).getFileName().toString().replace("live.txt", "holders.txt").replace(".txt", ".csv"));
++        try (PrintWriter out = new PrintWriter(Files.newBufferedWriter(dest))) {
++            out.println("source,x,z,kind,level,loads");
++            for (String key : new String[]{"MAX_LEVEL", "FULL_CHUNK_LEVEL"}) {
++                out.println("limit,,," + key + "," + field(levels, null, key) + ",");
++            }
++            for (String key : new String[]{"toDrop", "unloadQueue"}) {
++                Collection<?> queue = (Collection<?>)field(map, chunks, key);
++                out.println("backlog,,," + key + "," + queue.size() + ",");
++            }
++            for (var entry : tickets.entrySet()) {
++                for (Object t : (Iterable<?>)entry.getValue()) {
++                    Object type = getType.invoke(t);
++                    write(out, "ticket", entry.getKey(), name(type), ticketLevel.invoke(t), doesLoad.invoke(type));
++                }
++            }
++            for (String key : new String[]{"updatingChunkMap", "visibleChunkMap", "pendingUnloads"}) {
++                Map<?, ?> holders = (Map<?, ?>)field(map, chunks, key);
++                for (var entry : holders.entrySet()) {
++                    Object holder = entry.getValue();
++                    Object chunk = getChunk.invoke(holder);
++                    String kind = chunk == null ? "empty" : chunk.getClass().getSimpleName();
++                    write(out, key, entry.getKey(), kind, holderLevel.invoke(holder), "");
++                }
++            }
++            if (out.checkError()) throw new IOException("Failed to write " + dest);
++        }
++    }
++
++    static int release(Object chunks) throws ReflectiveOperationException {
++        ClassLoader loader = chunks.getClass().getClassLoader();
++        Class<?> storage = loader.loadClass("net.minecraft.world.level.TicketStorage");
++        Class<?> pos = loader.loadClass("net.minecraft.world.level.ChunkPos");
++        Class<?> tickets = loader.loadClass("net.minecraft.server.level.Ticket");
++        Object unknown = loader.loadClass("net.minecraft.server.level.TicketType").getField("UNKNOWN").get(null);
++        Object manager = field(loader.loadClass("net.minecraft.server.level.ChunkMap"), chunks, "ticketStorage");
++        Map<?, ?> active = (Map<?, ?>)field(storage, manager, "tickets");
++        var ctor = pos.getConstructor(int.class, int.class);
++        Method remove = storage.getMethod("removeTicket", tickets, pos);
++        Method getLevel = tickets.getMethod("getTicketLevel");
++        Method getType = tickets.getMethod("getType");
++        Map<Long, Object> selected = new java.util.HashMap<>();
++        for (var entry : active.entrySet()) {
++            for (Object t : (Iterable<?>)entry.getValue()) {
++                if (getType.invoke(t) == unknown && (int)getLevel.invoke(t) == 36)
++                    selected.put((Long)entry.getKey(), t);
++            }
++        }
++        for (var entry : selected.entrySet()) {
++            long packed = entry.getKey();
++            remove.invoke(manager, entry.getValue(), ctor.newInstance((int)packed, (int)(packed >>> 32)));
++        }
++        return selected.size();
++    }
++
++    static void settle(Object chunks, Object cache) throws ReflectiveOperationException, InterruptedException {
++        ClassLoader loader = chunks.getClass().getClassLoader();
++        Class<?> map = loader.loadClass("net.minecraft.server.level.ChunkMap");
++        Class<?> source = loader.loadClass("net.minecraft.server.level.ServerChunkCache");
++        Method update = source.getDeclaredMethod("runDistanceManagerUpdates");
++        Method unload = map.getDeclaredMethod("processUnloads", java.util.function.BooleanSupplier.class);
++        Method poll = source.getMethod("pollTask");
++        update.setAccessible(true);
++        unload.setAccessible(true);
++        java.util.function.BooleanSupplier ready = () -> true;
++        int quiet = 0;
++        for (int n = 0; n < 300; n++) {
++            boolean changed = (boolean)update.invoke(cache);
++            unload.invoke(chunks, ready);
++            for (int i = 0; i < 4096 && (boolean)poll.invoke(cache); i++) changed = true;
++            if (!changed && ((Map<?, ?>)field(map, chunks, "pendingUnloads")).isEmpty()) {
++                if (++quiet >= 10) return;
++            } else quiet = 0;
++            Thread.sleep(20);
++        }
++        throw new IllegalStateException("Chunk work still pending");
++    }
++}
+diff --git a/src/main/java/io/github/eath1283/worldgend/TicketPatchProbe.java b/src/main/java/io/github/eath1283/worldgend/TicketPatchProbe.java
+new file mode 100644
+--- /dev/null
++++ b/src/main/java/io/github/eath1283/worldgend/TicketPatchProbe.java
+@@ -0,0 +1,39 @@
++package io.github.eath1283.worldgend;
++
++import java.io.IOException;
++import java.io.PrintWriter;
++import java.nio.file.Files;
++import java.nio.file.Path;
++import java.util.concurrent.ConcurrentHashMap;
++import java.util.concurrent.atomic.LongAdder;
++
++public final class TicketPatchProbe {
++    private static final ConcurrentHashMap<String, String> origins = new ConcurrentHashMap<>();
++    private static final ConcurrentHashMap<String, LongAdder> counts = new ConcurrentHashMap<>();
++
++    public static void record(String method, int x, int z, Object status) {
++        String key = method + "\t" + x + "\t" + z + "\t" + status;
++        counts.computeIfAbsent(key, k -> new LongAdder()).increment();
++        origins.computeIfAbsent(key, k -> {
++            StringBuilder s = new StringBuilder();
++            for (StackTraceElement frame : Thread.currentThread().getStackTrace()) {
++                if (frame.getClassName().equals(TicketPatchProbe.class.getName()) ||
++                        frame.getClassName().startsWith("java.util.concurrent.ConcurrentHashMap") ||
++                        frame.getClassName().equals("java.lang.Thread")) continue;
++                if (!s.isEmpty()) s.append(" > ");
++                s.append(frame.getClassName()).append('.').append(frame.getMethodName());
++            }
++            return s.toString();
++        });
++    }
++
++    static void dump(String histogram) throws IOException {
++        Path dest = Path.of(histogram).resolveSibling("requests.tsv");
++        try (PrintWriter out = new PrintWriter(Files.newBufferedWriter(dest))) {
++            out.println("method\tx\tz\tstatus\tcalls\tfirst_stack");
++            origins.keySet().stream().sorted().forEach(key ->
++                out.println(key + "\t" + counts.get(key).sum() + "\t" + origins.get(key)));
++            if (out.checkError()) throw new IOException("Failed to write " + dest);
++        }
++    }
++}
+diff --git a/src/main/kotlin/io/github/eath1283/worldgend/HeadlessWorldgen.kt b/src/main/kotlin/io/github/eath1283/worldgend/HeadlessWorldgen.kt
+--- a/src/main/kotlin/io/github/eath1283/worldgend/HeadlessWorldgen.kt
++++ b/src/main/kotlin/io/github/eath1283/worldgend/HeadlessWorldgen.kt
+@@ -1024,6 +1024,22 @@
+         )
+         println("Done: ${result.ok} chunks generated, ${result.failed} failed in ${totalMs}ms (fill=${fillMs}ms, flush=${flushMs}ms).")
+         if (histogramPath != null) checkNotNull(workerStats).histogram(histogramPath, dedicatedServer)
++        if (histogramPath != null) HolderCensus.capture(chunkMapForStall, histogramPath)
++        if (histogramPath != null && System.getenv("ORION_POST_RUN_CENSUS") == "1") {
++            check(System.getProperty("saveworld") == "false" && schedulerMode == "orion5.10")
++            val root = File(histogramPath).parentFile
++            fun sample(stage: String) {
++                HolderCensus.settle(chunkMapForStall, chunkSource)
++                val out = File(root, "$stage.txt").absolutePath
++                checkNotNull(workerStats).histogram(out, dedicatedServer)
++                HolderCensus.capture(chunkMapForStall, out)
++            }
++            TicketPatchProbe.dump(histogramPath)
++            sample("settled")
++            val removed = HolderCensus.release(chunkMapForStall)
++            File(root, "released-count.txt").writeText("$removed\n")
++            sample("released")
++        }
+         saveWorldIfRequested()
+         return
+     }
+diff --git a/src/main/kotlin/io/github/eath1283/worldgend/OrionPatchAgent.kt b/src/main/kotlin/io/github/eath1283/worldgend/OrionPatchAgent.kt
+--- a/src/main/kotlin/io/github/eath1283/worldgend/OrionPatchAgent.kt
++++ b/src/main/kotlin/io/github/eath1283/worldgend/OrionPatchAgent.kt
+@@ -529,6 +529,15 @@
+             })
+             System.err.println("[OrionPatchAgent] getChunk(): patched $matches read(s) of `mainThread`")
+
++            if (System.getenv("ORION_POST_RUN_CENSUS") == "1") {
++                for (name in listOf("getChunk", "getChunkFuture", "getChunkFutureMainThread")) {
++                    val method = cc.getDeclaredMethod(name, getChunk.parameterTypes)
++                    method.insertBefore(
++                        "{ if (\$4 && net.minecraft.server.level.ChunkLevel.byStatus(\$3) == 36) " +
++                            "io.github.eath1283.worldgend.TicketPatchProbe.record(\"$name\", \$1, \$2, \$3); }"
++                    )
++                }
++            }
+             val bytes = cc.toBytecode()
+             if (System.getProperty("orion.patchDebugDump") == "true") {
+                 java.io.File("/tmp/ServerChunkCache_patched.class").writeBytes(bytes)

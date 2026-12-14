@@ -18,13 +18,14 @@ See [`TUTORIAL.md`](TUTORIAL.md) for the how and why.
 
 Put the official server jar (or a symlink) at `servers/mojang-26-3-server.jar` or `servers/mojang-26-1-1-server.jar`. That's the whole install.
 
-Orion 5.9 runs natively on both **Minecraft 26.3** (`dataVersion=5023`) and **Minecraft 26.1.1**
+Orion 5.9 and 5.10 run on both **Minecraft 26.3** (`dataVersion=5023`) and **Minecraft 26.1.1**
 (`dataVersion=4788`) from the same build. `ServerBootstrap` selects the authentication and
 `DedicatedServer` constructor signatures at runtime, while legacy 26.1.1 density/noise patches
 (`DensityCellPatch`, `DensitySimdPatch`, `ImprovedNoisePatch`, and `StagePatch.biomeFlat`) stay
 automatically gated off on 26.3 where Mojang's `TERRAIN` / `DensityVolume` / `MaterialSystem`
-rewrite supersedes them. See [`SERVER-26.3.md`](SERVER-26.3.md) and `#87` in
-[`scientific-findings-81-120.md`](scientific-findings-81-120.md).
+rewrite supersedes them. See [`SERVER-26.3.md`](SERVER-26.3.md) for the port,
+[#92 for 5.10 performance](scientific-findings-81-120.md#92-orion-510-against-59-on-minecraft-263)
+and [#93 for saved-world comparisons](scientific-findings-81-120.md#93-what-throughput-misses-in-saved-worlds).
 
 ## Running
 
@@ -47,8 +48,9 @@ instead of one misleading average. Smaller is better. Formal definition: `scient
 
 Options (all inert when omitted):
 
-- `-Dscheduler=mosaic|orion|orion2|orion2.1|orion2.2|orion3|orion4|orion5|orion5.1|...|orion5.8|orion5.9`
+- `-Dscheduler=mosaic|orion|orion2|orion2.1|orion2.2|orion3|orion4|orion5|orion5.1|...|orion5.8|orion5.9|orion5.10`
 - `-Dworldgen.seed=<signed 64-bit>` (default `69`)
+- `-Dworldgen.dimension=overworld|the_nether|the_end` selects the target dimension (default `overworld`).
 - `-Dworldgen.progress=true` for machine-readable progress lines, or `-Dworldgen.progressfile=<path>`
 - `-PmaxBgThreads=N` caps `Util.getMaxThreads()`. It is a ceiling: `clamp(cpus - 1, 1, N)`
   (`scientific-findings-1-40.md` #13)
@@ -81,7 +83,7 @@ into bounded 262,144-chunk runs.
 
 ![Orion v5.x eMSPC, tail latency, and reliability evolution from v5.0 through v5.9 on 26.1.1 and 26.3](findings/orion_v5_evolution.png)
 
-The engine defaults to `mosaic`; the current best is **v5.9**. The harness defaults to v5.1
+The engine defaults to `mosaic`. Select **`orion5.10`** for Minecraft 26.3. The harness defaults to v5.1
 (`../harness/src/config.rs`).
 
 - **v4** is v3 plus a ported structure-generator thread-safety fix (`-Dorion.patchStructureGenState=true`,
@@ -147,6 +149,35 @@ The engine defaults to `mosaic`; the current best is **v5.9**. The harness defau
   `4.22 eMSPC` (`236.8 CPS`, tile 16), bit-exact against 26.3 core `orion5` (`0/256` block/biome digest diffs),
   with C1GC + LZ4 persistence and clean official 26.3 server reloads (#87, [`SERVER-26.3.md`](SERVER-26.3.md)).
 
+- **v5.10** keeps the v5.9 scheduler and 32-chunk admission window. On Minecraft 26.3 it
+  generated **311–321 chunks/s** at 65,536 chunks, up from 231–240 in eight paired
+  direct launches. Median throughput rose **36.09%** and worker allocation fell
+  **80.02%**. At 6,400 chunks the median rate gain was 21.98%. The two
+  1,048,576-chunk runs sustained **342.72 and 343.73 chunks/s**
+  (2.918 and 2.909 eMSPC), up 55.15% and 53.24%. Heap use after full GC still
+  grew to nearly 10 GiB (#96). These are Overworld results on one eight-vCPU
+  machine with OpenJDK 25, 16 GiB pretouched, ParallelGC, seven configured
+  workers and seed 69. The timer includes the C1GC drain and excludes the
+  final world export. With export included, 5.10 reached 325.31 and 328.22
+  chunks/s at 65,536 chunks (#95).
+
+  The engine accelerates volume noise, interpolation, structure density, material
+  selection, aquifer queries and biome lookup. It processes long runs of air and rock together, shares
+  unchanged light maps across snapshots and releases density buffers at chunk close.
+  The 5.10 launchers enable compact object headers with ParallelGC on JDK 25.
+  Pass `-XX:-UseCompactObjectHeaders` to `run_direct.py` to opt out.
+  C1GC streams eligible chunks from the start at 36,864 targets in the
+  Overworld, 57,600 in the Nether and 82,944 in the End (#94).
+  For ordered checks, the exterior ring now supplies light. This widens the
+  `region` feature boundary and can change edge blocks on either scheduler.
+  Use `-Dorion.orderBoundaryLight=false` to compare with the old boundary (#93).
+  The `terrainPatch` line lists installed transformations. On 26.1.1 it reports
+  `not_applicable` and uses the v5.9 compute paths. See [the million-chunk tests](scientific-findings-81-120.md#96-a-million-chunks-on-a-16-gib-heap),
+  [individual runs](findings/orion510_runs.csv), [paired comparisons](findings/orion510_pairs.csv)
+  and [save checks](findings/orion510_checks.csv).
+
+![Paired throughput and eMSPC at 6,400, 65,536, 262,144 and 1,048,576 chunks](findings/orion510_release.png)
+
 Orion v2.1 uses raster target order; v2.2 is the scatter-ordered variant.
 
 The full experiment log (GC comparisons, JFR profiles, Paper/Leaf head-to-heads, MC-55596) is in
@@ -155,15 +186,16 @@ The full experiment log (GC comparisons, JFR profiles, Paper/Leaf head-to-heads,
 ## Leaderboard
 
 Every scheduler plus real Paper, Leaf, and Leaf-with-crack-flags, ranked by effective MSPC, one
-row per recorded run (599 total), generated from `findings/leaderboard_entries.csv`:
+row per recorded run, generated from `findings/leaderboard_entries.csv`:
 
 ```
 python3 findings/generate_leaderboard.py   # regenerates findings/leaderboard.html
 ```
 
-It is not a rigorous ranking: rows span different sessions and box states, and run-to-run noise
-is ~9% (#16, #17, #32). The rigorous version is `scientific-findings-1-40.md` #1-#35 and
-`cursed-scientific-advancements.md`.
+Rows span different sessions, workloads and machines. This host has seen roughly 9%
+run-to-run variation (#16, #17, #32). Filter by chunk count and search for
+`final_t16_` to see the matched 65,536-chunk 26.3 runs. See the
+[paired changes](findings/orion510_pairs.csv) for the within-round comparison.
 
 ## Project layout
 
@@ -176,6 +208,7 @@ vector and cell kernels). See [`ARCHITECTURE.md`](ARCHITECTURE.md) for how the p
 | `ServerRuntime.kt`, `Reflect.kt` | Finds the server jar and builds the `URLClassLoader`; thin reflection helpers (`Mc`) |
 | `Orion.kt`, `OrionV2.kt`, `OrionV2_1.kt`, `OrionV2_2.kt`, `OrionV3.kt` | Frontier schedulers v1-v3 (conflict-checked admission). Kept as benchmark baselines |
 | `OrionV5.kt`, `OrionParallelSteps.kt`, `OrionServerThread.kt` | Current scheduler: dispatches chunks, runs vanilla's generation steps on a worker pool under greedy/FIFO area locks, and marks the poll thread as server-thread everywhere |
+| `Orion5Profile.kt`, `TerrainPatch.kt`, `VolumeNoise.java` | v5.x feature gates, 26.3 transformations and noise kernel |
 | `OrionPatchAgent.kt`, `StagePatch.kt`, `OldChunkScan.kt` | Java agent (`Premain-Class`): javassist patches selected per `-Dscheduler` and `-Dorion.patch*` flags, exact v5.9 stage shortcuts (26.1.1 & 26.3), and empty-region scan skip |
 | `DensityCellPatch.kt`, `DensitySimdPatch.kt`, `ImprovedNoisePatch.kt`, `AllocationPatch.kt` | Compute patches: v5.7 cell fill, v5.1 SIMD batches, v5.2 Perlin kernel, v5.3 allocation fixes (legacy compute patches gated off on 26.3) |
 | `RegionChunkMemo.kt`, `MemoizingPredicate.kt` | Lookup memos (`WorldGenRegion.getChunk`, biome-condition tests) |
@@ -188,6 +221,7 @@ vector and cell kernels). See [`ARCHITECTURE.md`](ARCHITECTURE.md) for how the p
 | `*.java` | `DensityBatch`/`DensityVector` (SIMD), `DensityCell*`/`DensitySurfaceCache` (v5.7), `BlockStateSnapshot` |
 | `src/test/` | Unit tests for the kernels, snapshotting, and the v5 failure path |
 | `run_direct.py` | Direct launcher: adds the Vector API module, rebuilds the agent, runs a scheduler |
+| `findings/run_orion510.py`, `findings/run_orion510_suite.py` | Isolated 26.3 comparisons and a resumable Linux driver for longer series |
 | `wrapper/` | `worldgend-wrap.jar` / TUI front end for end users (own README) |
 | `landing-page/` | Vite site deployed by `.github/workflows/landing-page.yml` |
 | `TUTORIAL.md`, `SERVER-26.3.md` | Narrative walkthrough (`TUTORIAL.md`) and 26.3 compatibility/port reference (`SERVER-26.3.md`) |

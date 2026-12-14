@@ -1,8 +1,10 @@
 package io.github.eath1283.worldgend.c1gc
 
+import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
+import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
@@ -14,6 +16,67 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class C1GCWriteGateTest {
+    @Test
+    fun saturationLeavesThePollThreadFreeToUnblockTheWriter() {
+        val handoff = SnapshotHandoff(2)
+        val queue = ArrayBlockingQueue<Runnable>(1)
+        val writers = ThreadPoolExecutor(1, 1, 1, TimeUnit.SECONDS, queue, handoff)
+        val poller = Executors.newSingleThreadExecutor()
+        val workerReady = CountDownLatch(1)
+        val polled = CountDownLatch(1)
+        val counts = Array(4) { AtomicInteger() }
+        try {
+            writers.execute {
+                workerReady.countDown()
+                polled.await()
+            }
+            assertTrue(workerReady.await(5, TimeUnit.SECONDS))
+            poller.submit {
+                repeat(3) { i -> writers.execute { counts[i].incrementAndGet() } }
+                assertTrue(handoff.paused)
+                assertEquals(2, handoff.peak)
+                assertEquals(2, handoff.deferrals)
+                assertTrue(!handoff.resume(queue))
+                assertTrue(counts.all { it.get() == 0 })
+                polled.countDown()
+                while (!handoff.resume(queue)) Thread.yield()
+            }.get(5, TimeUnit.SECONDS)
+            assertTrue(!handoff.paused)
+            handoff.beginFlush(queue)
+            writers.execute { counts[3].incrementAndGet() }
+            writers.shutdown()
+            assertTrue(writers.awaitTermination(5, TimeUnit.SECONDS))
+            assertTrue(counts.all { it.get() == 1 })
+        } finally {
+            polled.countDown()
+            writers.shutdownNow()
+            poller.shutdownNow()
+        }
+    }
+
+    @Test
+    fun finalDrainPreservesThePartOfABatchThatDidNotFit() {
+        val handoff = SnapshotHandoff(2)
+        val queue = ArrayBlockingQueue<Runnable>(1)
+        val writers = ThreadPoolExecutor(1, 1, 1, TimeUnit.SECONDS, queue, handoff)
+        val order = mutableListOf<Int>()
+        val wait = CountDownLatch(1)
+        try {
+            writers.execute { wait.await() }
+            repeat(3) { i -> writers.execute { order.add(i) } }
+            assertTrue(handoff.paused)
+            wait.countDown()
+            handoff.beginFlush(queue)
+            writers.execute { order.add(3) }
+            writers.shutdown()
+            assertTrue(writers.awaitTermination(5, TimeUnit.SECONDS))
+            assertEquals(listOf(0, 1, 2, 3), order)
+        } finally {
+            wait.countDown()
+            writers.shutdownNow()
+        }
+    }
+
     @Test
     fun boundsConcurrentWritesAndTracksPeakAndThrottled() {
         val limit = 2
@@ -94,6 +157,46 @@ class C1GCWriteGateTest {
 
         assertEquals(0, gate.activeCount())
         assertEquals(2, doneCount.get())
+    }
+
+    @Test
+    fun flushWaitsForThePersistenceCallback() {
+        val gate = PendingWriteGate(1)
+        val write = CompletableFuture<Void>()
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val pool = Executors.newFixedThreadPool(2)
+        try {
+            gate.submit({ write }) {
+                entered.countDown()
+                release.await()
+            }
+            val completing = pool.submit { write.complete(null) }
+            assertTrue(entered.await(5, TimeUnit.SECONDS))
+            val waiter = pool.submit { gate.awaitAll() }
+            assertFailsWith<java.util.concurrent.TimeoutException> { waiter.get(100, TimeUnit.MILLISECONDS) }
+            release.countDown()
+            completing.get(5, TimeUnit.SECONDS)
+            waiter.get(5, TimeUnit.SECONDS)
+            assertEquals(0, gate.activeCount())
+        } finally {
+            release.countDown()
+            pool.shutdownNow()
+        }
+    }
+
+    @Test
+    fun flushReportsTheFirstCallbackFailureAfterReturningPermits() {
+        val gate = PendingWriteGate(1)
+        val write = CompletableFuture<Void>()
+        val failure = IllegalStateException("persistence transition failed")
+        gate.submit({ write }) { throw failure }
+        write.complete(null)
+        assertEquals(0, gate.activeCount())
+        gate.submit({ CompletableFuture.completedFuture(null) }) { error("later failure") }
+        val thrown = assertFailsWith<IllegalStateException> { gate.awaitAll() }
+        assertEquals(failure, thrown.cause)
+        assertEquals(0, gate.activeCount())
     }
 
     @Test

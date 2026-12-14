@@ -26,7 +26,7 @@ object OrionParallelSteps {
     // touch is the stronghold statics (#56) and the template palette cache (agent). Placement
     // (FEATURES) and spawn still take the lock.
     @JvmField val parallelStructureStarts =
-        System.getProperty("orion.structureStarts", if (System.getProperty("scheduler") == "orion5.9") "parallel" else "serial") == "parallel"
+        System.getProperty("orion.structureStarts", if (Orion5Profile.current.v59) "parallel" else "serial") == "parallel"
 
     // global: one lock for all placement (v5.9). start: placement locks only its own StructureStart,
     // striped. none: unsafe ceiling probe, no placement lock.
@@ -84,7 +84,7 @@ object OrionParallelSteps {
     // v5.9 (#83): the FIFO queues chain neighboring FEATURES squares into single file, because a
     // task queues behind waiters it does not conflict with once they run. Greedy mode starts any
     // task whose square is free; a waiter passed over BYPASS_LIMIT times reserves its square.
-    private val greedy = System.getProperty("orion.areaLock", if (System.getProperty("scheduler") == "orion5.9") "greedy" else "fifo") == "greedy"
+    private val greedy = System.getProperty("orion.areaLock", if (Orion5Profile.current.v59) "greedy" else "fifo") == "greedy"
     private const val BYPASS_LIMIT = 16
     private val held = HashSet<Long>()
     private val waiting = ArrayList<Task>()
@@ -112,23 +112,32 @@ object OrionParallelSteps {
         return when (name) {
             // Light already has its own dispatcher lane; FULL hops to the main thread itself.
             "empty", "initialize_light", "light", "full" -> {
-                inline.incrementAndGet()
-                val trace = if (OrionTrace.enabled) LongArray(9).also {
-                    it[0] = index.toLong(); it[1] = x.toLong(); it[2] = z.toLong(); it[3] = System.nanoTime()
-                } else null
-                OrionTrace.spin(index)
-                val future = handle.invoke(step, context, cache, chunk) as CompletableFuture<*>
-                if (trace != null) {
-                    trace[7] = System.nanoTime()
-                    future.whenComplete { _, _ -> trace[8] = System.nanoTime(); OrionTrace.step(trace) }
+                fun start(): CompletableFuture<*> {
+                    inline.incrementAndGet()
+                    val trace = if (OrionTrace.enabled) LongArray(9).also {
+                        it[0] = index.toLong(); it[1] = x.toLong(); it[2] = z.toLong(); it[3] = System.nanoTime()
+                    } else null
+                    OrionTrace.spin(index)
+                    val future = handle.invoke(step, context, cache, chunk) as CompletableFuture<*>
+                    if (trace != null) {
+                        trace[7] = System.nanoTime()
+                        future.whenComplete { _, _ -> trace[8] = System.nanoTime(); OrionTrace.step(trace) }
+                    }
+                    return future
                 }
-                future
+                val order = featureOrder
+                when {
+                    order == null || !orderLight -> start()
+                    name == "initialize_light" -> afterFeatures(order, x, z, lighting = true, ::start)
+                    name == "light" -> order.boundary?.neighbors(x, z)?.thenCompose { start() } ?: start()
+                    else -> start()
+                }
             }
             "structure_starts", "structure_references" ->
                 schedule(Task(x, z, 0, index), serial = !parallelStructureStarts, handle, step, context, cache, chunk)
             "spawn" -> schedule(Task(x, z, 0, index), serial = true, handle, step, context, cache, chunk)
             "features" -> featureOrder?.let { order ->
-                scheduleFeaturesInOrder(order, x, z) {
+                afterFeatures(order, x, z, lighting = false) {
                     schedule(Task(x, z, maxOf(writeRadius, 0), index), serial = false, handle, step, context, cache, chunk)
                 }
             } ?: schedule(Task(x, z, maxOf(writeRadius, 0), index), serial = false, handle, step, context, cache, chunk)
@@ -141,9 +150,42 @@ object OrionParallelSteps {
     // first) makes each chunk's blocks a function of positions, not of scheduling.
     // bounds (minX, minZ, maxX, maxZ inclusive) limits waits to chunks the caller will generate to
     // FEATURES; null waits on every lower-key neighbor, pulling in a bounded closure (depth <= 16).
-    class FeatureOrder(val bounds: IntArray?, val kick: BiFunction<Int, Int, CompletableFuture<*>>) {
+    class FeatureOrder(
+        val bounds: IntArray?,
+        val boundary: LightBoundary?,
+        val kick: BiFunction<Int, Int, CompletableFuture<*>>,
+    ) {
         fun covers(x: Int, z: Int) =
             bounds == null || (x >= bounds[0] && z >= bounds[1] && x <= bounds[2] && z <= bounds[3])
+    }
+
+    // INITIALIZE_LIGHT alone leaves incoming light dependent on submission order.
+    // Only target edges wait, so an exterior LIGHT task never waits back on its caller.
+    class LightBoundary(private val lo: Int, private val hi: Int, private val light: (Int, Int) -> CompletableFuture<*>) {
+        private val requested = ConcurrentHashMap<Long, CompletableFuture<Void>>()
+        val size get() = requested.size
+
+        private fun request(x: Int, z: Int): CompletableFuture<Void> {
+            val result = CompletableFuture<Void>()
+            requested.putIfAbsent(pack(x, z), result)?.let { return it }
+            try {
+                light(x, z).whenComplete { _, error ->
+                    if (error != null) result.completeExceptionally(error) else result.complete(null)
+                }
+            } catch (error: Throwable) {
+                result.completeExceptionally(error)
+            }
+            return result
+        }
+
+        fun neighbors(x: Int, z: Int): CompletableFuture<Void>? {
+            if (x !in lo..hi || z !in lo..hi || (x != lo && x != hi && z != lo && z != hi)) return null
+            val required = ArrayList<CompletableFuture<Void>>(5)
+            for (px in x - 1..x + 1) for (pz in z - 1..z + 1) {
+                if (px !in lo..hi || pz !in lo..hi) required.add(request(px, pz))
+            }
+            return CompletableFuture.allOf(*required.toTypedArray())
+        }
     }
 
     @Volatile private var featureOrder: FeatureOrder? = null
@@ -157,6 +199,9 @@ object OrionParallelSteps {
     private val featuresDone = HashSet<Long>()
     private val featuresKicked = HashSet<Long>()
     private val gatesWaitingOn = HashMap<Long, ArrayList<Gate>>()
+    private val orderLight = System.getProperty("orion.orderLight", "true").toBoolean()
+    val orderBoundaryLight = orderLight && System.getProperty("orion.orderBoundaryLight", "true").toBoolean()
+    private val lightGated = AtomicLong()
     private val gated = AtomicLong()
     private val kicks = AtomicLong()
     private val orderViolations = AtomicLong()
@@ -165,26 +210,36 @@ object OrionParallelSteps {
 
     private fun colorKey(x: Int, z: Int) = 3 * Math.floorMod(x, 3) + Math.floorMod(z, 3)
 
-    private fun scheduleFeaturesInOrder(order: FeatureOrder, x: Int, z: Int, run: () -> CompletableFuture<Any?>): CompletableFuture<Any?> {
+    // A feature can write one chunk beyond its origin. Snapshot sky sources only when
+    // every contributing feature has finished, including higher colors in that ring.
+    private fun afterFeatures(
+        order: FeatureOrder, x: Int, z: Int, lighting: Boolean, run: () -> CompletableFuture<*>,
+    ): CompletableFuture<Any?> {
         val self = pack(x, z)
         val key = colorKey(x, z)
+        val radius = if (lighting) 1 else 2
         val result = CompletableFuture<Any?>()
         val begin = Runnable {
-            if (verify) checkOrder(order, x, z)
-            run().whenComplete { value, error ->
-                markFeaturesDone(self)
+            if (verify) checkOrder(order, x, z, lighting)
+            val future = try {
+                run()
+            } catch (error: Throwable) {
+                CompletableFuture.failedFuture<Any>(error)
+            }
+            future.whenComplete { value, error ->
+                if (!lighting) markFeaturesDone(self)
                 if (error != null) result.completeExceptionally(error) else result.complete(value)
             }
         }
         val waitingOn = ArrayList<Long>()
         val toKick = ArrayList<Long>()
         synchronized(featuresLock) {
-            featuresStarted.add(self)
-            for (dx in -2..2) {
-                for (dz in -2..2) {
+            if (!lighting) featuresStarted.add(self)
+            for (dx in -radius..radius) {
+                for (dz in -radius..radius) {
                     val px = x + dx
                     val pz = z + dz
-                    if (colorKey(px, pz) >= key || !order.covers(px, pz)) continue
+                    if ((!lighting && colorKey(px, pz) >= key) || !order.covers(px, pz)) continue
                     val p = pack(px, pz)
                     if (p in featuresDone) continue
                     waitingOn.add(p)
@@ -199,7 +254,7 @@ object OrionParallelSteps {
         if (waitingOn.isEmpty()) {
             begin.run()
         } else {
-            gated.incrementAndGet()
+            (if (lighting) lightGated else gated).incrementAndGet()
             kicks.addAndGet(toKick.size.toLong())
             // Chunks that reached FEATURES before ordering was enabled (spawn prep) never pass
             // through here, so the kicked future completing is also a done signal.
@@ -222,13 +277,14 @@ object OrionParallelSteps {
         for (gate in ready) gate.begin.run()
     }
 
-    private fun checkOrder(order: FeatureOrder, x: Int, z: Int) = synchronized(featuresLock) {
+    private fun checkOrder(order: FeatureOrder, x: Int, z: Int, lighting: Boolean) = synchronized(featuresLock) {
         val key = colorKey(x, z)
-        for (dx in -2..2) {
-            for (dz in -2..2) {
+        val radius = if (lighting) 1 else 2
+        for (dx in -radius..radius) {
+            for (dz in -radius..radius) {
                 if ((dx == 0 && dz == 0) || !order.covers(x + dx, z + dz)) continue
                 val done = pack(x + dx, z + dz) in featuresDone
-                if (done != (colorKey(x + dx, z + dz) < key) && orderViolations.incrementAndGet() <= 6) {
+                if (done != (lighting || colorKey(x + dx, z + dz) < key) && orderViolations.incrementAndGet() <= 6) {
                     violationSample.add("${x + dx},${z + dz}->$x,$z")
                 }
             }
@@ -404,6 +460,6 @@ object OrionParallelSteps {
             "maxRunning=${maxRunning.get()} leakedCells=${synchronized(cells) { cells.size + held.size + waiting.size }}" +
             " structureLock=$lockMode areaLock=${if (greedy) "greedy" else "fifo"} bypasses=${bypasses.get()} structureStarts=${if (parallelStructureStarts) "parallel" else "serial"}" +
             (if (verify) " overlapViolations=${overlapViolations.get()}" else "") +
-            (if (featureOrder != null) " gated=${gated.get()} kicks=${kicks.get()} kickFailures=${kickFailures.get()} featuresDone=${synchronized(featuresLock) { featuresDone.size }} " +
+            (if (featureOrder != null) " gated=${gated.get()} lightGated=${lightGated.get()} boundaryLights=${featureOrder?.boundary?.size ?: 0} kicks=${kicks.get()} kickFailures=${kickFailures.get()} featuresDone=${synchronized(featuresLock) { featuresDone.size }} " +
                 "stuckGates=${synchronized(featuresLock) { gatesWaitingOn.size }}" + (if (verify) " orderViolations=${orderViolations.get()} ${synchronized(featuresLock) { violationSample.toString() }}" else "") else "")
 }

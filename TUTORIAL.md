@@ -211,7 +211,7 @@ its chunk in memory. v5.8 lets the poll thread run them. Short runs are unchange
 chunks it is 13-14% faster, because the heap no longer fills up
 ([finding #82](scientific-findings-81-120.md)).
 
-## Orion v5.9: the current best
+## Orion v5.9 and the area lock
 
 `-Dscheduler=orion5.9` adds four speedups to v5.8 and admits 32 chunks at a time instead of 16.
 The largest single gain is the area lock: a step that writes to its neighbors now starts as soon
@@ -229,6 +229,93 @@ python3 run_direct.py -Xms16g -Xmx16g -XX:+AlwaysPreTouch -XX:+UseParallelGC \
 Add `-Dorion.maxinflight=16` if you care about how long each chunk takes rather than the whole
 run. If a run seems stuck, look at `orion_stall.txt`: any chunk unfinished after 30 s is dumped
 there with its neighbors and the poll thread's stack.
+
+## Orion v5.10 on Minecraft 26.3
+
+On JDK 25 the direct runner, wrapper and Rust harness enable
+`-XX:+UseCompactObjectHeaders` for Orion 5.10 with ParallelGC. For the original
+object layout, pass `-XX:-UseCompactObjectHeaders` directly or
+`--jvm-arg=-XX:-UseCompactObjectHeaders` to the wrapper. This affects memory
+allocated per object. The heap limit and pretouch settings are separate.
+
+Use the v5.9 command above with `-Dscheduler=orion5.10`. The engine loads the first JAR
+alphabetically in `servers/`. For a comparison with multiple versions installed, put the
+official bundle at `../mojang/mojang-26-3-server.jar` and use the isolated runner. From
+the project directory with JDK 25 on the path, try
+
+```bash
+python3 findings/run_orion510.py --tag small --tile 5 --rounds 2
+python3 findings/run_orion510.py --tag saved --mode check --tile 2 --shift 100 --reload
+python3 findings/run_orion510.py --tag export --mode export --tile 5 --reload
+python3 findings/collect_orion510.py --output build/summary build/orion510
+```
+
+Each arm gets its own world. Use a fresh tag to repeat a test. For a 65,536-chunk comparison,
+use `--tile 16` with a 16 GiB heap and space for region files. C1GC writes evicted chunks
+even with `-Dsaveworld=false`. The runner keeps the logs and removes its generated timing
+worlds unless you supply `--keep`. Check and export runs retain the worlds.
+
+For bulk generation, start with 32 in flight. To shorten individual waits, try
+`--window 24` in the isolated runner, `-Dorion.maxinflight=24` in `run_direct.py`,
+or `--jvm-arg=-Dorion.maxinflight=24` with the `orion510-65k` launcher preset.
+In finding #97, 24 reduced p99 latency by 14.04% at a 4.94% throughput cost.
+At 16, p99 fell 33.33% and throughput fell 7.68%. Those are median changes
+from four matched 65,536-chunk runs on this machine.
+
+Read `build/summary/orion510_runs.csv`. Divide `total_ms` by `chunks` for eMSPC and use
+`1000 * chunks / total_ms` for chunks per second. Both include the flush. The `mspc_p50`
+and `mspc_p99` columns measure individual request latency while many requests are in flight.
+Save checks do extra work and live in `orion510_checks.csv`. For a Nether or End check add
+`--dimension the_nether` or `--dimension the_end` and choose a shift away from spawn.
+
+Use `--order closure` to compare interior positions across squares of different sizes.
+For a fixed square the default check order, `region`, bounds the feature work.
+Both orders request light from the outer ring so that a cave opening just outside
+the square can illuminate its inside edge. The extra feature writers can also
+change edge blocks compared with earlier `region` checks. To use the old extent,
+pass `-Dorion.orderBoundaryLight=false` to both arms. Use
+`--order natural --allow-drift` to measure variation with the normal scheduler.
+See #93 for the comparison procedure.
+
+Use `--mode export` for generation with the normal scheduler and a final save.
+`with_save_ms`, `with_save_emspc` and `with_save_cps` count both parts of the job.
+The independent region-file scan and optional vanilla reload happen afterwards.
+
+For a sequence of longer comparisons on Linux, inspect the plan with
+`python3 findings/run_orion510_suite.py --stages core product --dry-run`.
+Run the same command without `--dry-run` to launch one JVM at a time. It uses
+`build/series` and rechecks existing results when you repeat the command.
+See [the benchmark guide](../benching.md) for the larger stages and disk checks.
+The `distance` stage needs the completed tile-32 trials from `core`. It ran four
+1,048,576-chunk worlds one at a time. This host wrote about 14–16 GiB per run,
+and the heap still held about 10 GiB after late full collections. Leave space
+for the active world, earlier exports, JVM overhead and the operating system.
+
+To measure the cost of copying light maps, run the following comparison with a fresh
+tag. It keeps the original map on the middle arm and uses the same immediate C1GC
+setting for both 5.10 arms.
+
+```bash
+python3 findings/run_orion510.py --tag maps --mode light --tile 16 --rounds 2 \
+  --arms 'stock=orion5.9;full=orion5.10 -Dorion.terrain.layers=false;pages=orion5.10'
+python3 findings/collect_orion510.py --output build/summary build/orion510
+```
+
+`orion510_light.csv` reports clone counts, bytes allocated inside those calls and
+bytes per copy. To isolate just the sky column index, add a fourth arm with
+`-Dorion.terrain.tops=false`. Compare `top_bytes` plus `top_page_bytes` across
+the two 5.10 runs with layers enabled. A blank value for bytes per copy means
+the operation never ran.
+Worker allocation is cumulative over generation and flush. It can exceed the heap
+many times as the collector frees memory. Keep these instrumented runs separate
+from speed comparisons.
+The reload uses a disposable copy, requests four target chunks and checks the seed.
+Use `--mode check` to compare exact block and biome positions in ordered worlds.
+
+In `orion510_pairs.csv`, each row matches two unprofiled runs at the same settings.
+`orion510_effects.csv` reports the range and median of the **paired changes**, including
+separate results for each launch order. For example, finishing a fixed job in 80% of
+the original time gives 25% more chunks per second.
 
 ## Where to go next
 

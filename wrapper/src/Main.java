@@ -30,13 +30,18 @@ public final class Main {
     private static final Pattern PROGRESS = Pattern.compile("WGD_PROGRESS completed=(\\d+) total=(\\d+) elapsedMs=(\\d+)");
     static final List<String> SCHEDULERS = Arrays.asList("mosaic", "orion", "orion2", "orion2.1", "orion2.2",
         "orion3", "orion4", "orion5", "orion5.1", "orion5.2", "orion5.3", "orion5.4",
-        "orion5.5", "orion5.6", "orion5.7", "orion5.8", "orion5.9");
+        "orion5.5", "orion5.6", "orion5.7", "orion5.8", "orion5.9", "orion5.10");
     static final List<String> COLLECTORS = Arrays.asList("parallel", "g1", "zgc");
-    static final String ORION_BENCHMARK = "orion59-65k";
+    static final Map<String, String> ORION_BENCHMARKS = new LinkedHashMap<>();
+    static {
+        ORION_BENCHMARKS.put("orion59-65k", "orion5.9");
+        ORION_BENCHMARKS.put("orion510-65k", "orion5.10");
+    }
+    static final String PRESETS = String.join("|", ORION_BENCHMARKS.keySet());
     static final List<String> ORION_BENCHMARK_JVM_ARGS = Arrays.asList("-Dorion.maxinflight=32",
         "-Dworldgen.progress=false", "-Xlog:gc:file=gc.log:time,uptime,level,tags");
     private static final List<String> VECTOR_SCHEDULERS = Arrays.asList("orion5.1", "orion5.2",
-        "orion5.5", "orion5.6", "orion5.7", "orion5.8", "orion5.9");
+        "orion5.5", "orion5.6", "orion5.7", "orion5.8", "orion5.9", "orion5.10");
 
     private String mcVersion = "26.1.1";
     private long seed = 69;
@@ -130,11 +135,12 @@ public final class Main {
         }
     }
 
-    static Map<String, String> benchmarkSettings() {
-        // findings/run_mc263_profile.py, 26.3 A/B baseline at tile 16.
+    static Map<String, String> benchmarkSettings(String preset) {
+        String scheduler = ORION_BENCHMARKS.get(preset);
+        if (scheduler == null) throw new IllegalArgumentException("available presets are " + PRESETS);
         Map<String, String> settings = new LinkedHashMap<>();
         settings.put("mc_version", "26.3");
-        settings.put("scheduler", "orion5.9");
+        settings.put("scheduler", scheduler);
         settings.put("size", "256");
         settings.put("seed", "69");
         settings.put("heap", "16");
@@ -157,8 +163,7 @@ public final class Main {
         }
         String preset = settings.remove("preset");
         if (preset != null) {
-            if (!ORION_BENCHMARK.equals(preset)) throw new IllegalArgumentException("available preset is " + ORION_BENCHMARK);
-            benchmarkSettings().forEach(this::set);
+            benchmarkSettings(preset).forEach(this::set);
             jvmArgs.addAll(0, ORION_BENCHMARK_JVM_ARGS);
         }
         settings.forEach(this::set);
@@ -168,7 +173,7 @@ public final class Main {
     private void help() {
         System.out.println(
             "  run [key=value ...]   generate a world; repeat jvm-arg=ARG to pass worker JVM flags\n"
-          + "  run preset=" + ORION_BENCHMARK + "  use the Minecraft 26.3 Orion 5.9 benchmark settings\n"
+          + "  run preset=" + PRESETS + "  benchmark Minecraft 26.3 with Orion 5.9 or 5.10\n"
           + "  show                  print settings\n"
           + "  set <key> <value>     seed (number|random), size (chunks per side, multiple of 16),\n"
           + "                        scheduler (" + String.join("|", SCHEDULERS) + "), heap (GB|auto),\n"
@@ -325,6 +330,10 @@ public final class Main {
             Paths.get(System.getProperty("java.home"), "bin", "java").toString(), "-Xmx" + heap + "g"));
         if (pretouch) c.addAll(Arrays.asList("-Xms" + heap + "g", "-XX:+AlwaysPreTouch"));
         c.add(gc.equals("g1") ? "-XX:+UseG1GC" : gc.equals("zgc") ? "-XX:+UseZGC" : "-XX:+UseParallelGC");
+        if (scheduler.equals("orion5.10") && gc.equals("parallel")
+            && !jvmArgs.contains("-XX:+UseCompactObjectHeaders") && !jvmArgs.contains("-XX:-UseCompactObjectHeaders")) {
+            c.add("-XX:+UseCompactObjectHeaders");
+        }
         if (VECTOR_SCHEDULERS.contains(scheduler)) c.add("--add-modules=jdk.incubator.vector");
         c.addAll(Arrays.asList(
             "-Dworldgend.worker=true",

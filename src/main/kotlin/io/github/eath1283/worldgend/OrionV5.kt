@@ -31,7 +31,7 @@ class OrionV5(
         private const val POLL_BACKOFF_CAP_NANOS = 100_000L
         private const val STALL_CHECK_NANOS = 2_000_000_000L
         private val pollIsServerThread = System.getProperty("orion.pollServerThread")?.toBoolean()
-            ?: (System.getProperty("scheduler") == "orion5.9")
+            ?: Orion5Profile.current.v59
     }
 
     data class Result(val ok: Int, val failed: Int, val totalMs: Long)
@@ -49,6 +49,8 @@ class OrionV5(
         onProgress: (completed: Int, total: Int, elapsedMs: Long) -> Unit = { _, _, _ -> },
         // Runs on the poll thread between pollTask calls: main-thread work outside any vanilla task.
         onPoll: () -> Boolean = { false },
+        // Backpressure belongs here. A worker needed by an I/O future can be waiting for the poller.
+        pauseAdmission: () -> Boolean = { false },
         // A target still unfinished after stallNanos; called once per target from the waiting thread.
         onStall: (cx: Int, cz: Int, ageMs: Long) -> Unit = { _, _, _ -> },
     ): Result {
@@ -102,6 +104,7 @@ class OrionV5(
             try {
                 for (coord in coords) {
                     permits.acquire()
+                    while (!stop.get() && pauseAdmission()) LockSupport.parkNanos(POLL_BACKOFF_CAP_NANOS)
                     if (stop.get()) {
                         permits.release()
                         break

@@ -7,6 +7,7 @@ import javassist.ClassPool
 import javassist.CtClass
 import javassist.LoaderClassPath
 import javassist.CtNewMethod
+import javassist.CtField
 
 object StructureGenRaceDetector {
     private val active = java.util.concurrent.ConcurrentHashMap<Any, MutableSet<Thread>>()
@@ -55,7 +56,16 @@ object OrionPatchAgent {
     private const val STRONGHOLD_PIECES = "net.minecraft.world.level.levelgen.structure.structures.StrongholdPieces"
     private const val STRONGHOLD_PIECE_WEIGHT = "net.minecraft.world.level.levelgen.structure.structures.StrongholdPieces\$PieceWeight"
     private const val NETHER_FORTRESS_PIECES = "net.minecraft.world.level.levelgen.structure.structures.NetherFortressPieces"
-    private const val NETHER_FORTRESS_PIECE_WEIGHT = "net.minecraft.world.level.levelgen.structure.structures.NetherFortressPieces\$PieceWeight"
+    private const val NETHER_FORTRESS_PIECE_WEIGHT = "$NETHER_FORTRESS_PIECES\$PieceWeight"
+    private const val NETHER_FORTRESS_START = "$NETHER_FORTRESS_PIECES\$StartPiece"
+    private val structureGenTargets = setOf(STRONGHOLD_PIECES, STRONGHOLD_PIECE_WEIGHT, NETHER_FORTRESS_START)
+    @Volatile private var fortressPatched = false
+
+    fun requireFortressPatch(loader: ClassLoader) {
+        Class.forName(NETHER_FORTRESS_START, false, loader)
+        check(fortressPatched) { "Failed to isolate Nether fortress piece weights" }
+    }
+
     private const val DENSITY_FUNCTIONS_AP2 = "net.minecraft.world.level.levelgen.DensityFunctions\$Ap2"
     private const val CHUNK_MAP = "net.minecraft.server.level.ChunkMap"
     private const val STRUCTURE_START = "net.minecraft.world.level.levelgen.structure.StructureStart"
@@ -63,7 +73,7 @@ object OrionPatchAgent {
     private const val IO_WORKER = "net.minecraft.world.level.chunk.storage.IOWorker"
     private const val CHUNK_TASK_PRIORITY_QUEUE = "net.minecraft.server.level.ChunkTaskPriorityQueue"
     @JvmField val resortAllLevels =
-        System.getProperty("orion.dispatcherResort", if (System.getProperty("scheduler") == "orion5.9") "allLevels" else "vanilla") == "allLevels"
+        System.getProperty("orion.dispatcherResort", if (Orion5Profile.current.v59) "allLevels" else "vanilla") == "allLevels"
     @Volatile @JvmField var resortPatched = false
     @JvmField val strandedRescued = java.util.concurrent.atomic.LongAdder()
     @JvmField val staleSubmits = java.util.concurrent.atomic.LongAdder()
@@ -93,15 +103,12 @@ object OrionPatchAgent {
         val patchDfc = System.getProperty("orion.patchDfc") == "true"
         val patchParallelSteps = System.getProperty("orion.patchParallelSteps") == "true"
         val patchWorldgenLight = System.getProperty("orion.patchWorldgenLight") == "true"
-        val scheduler = System.getProperty("scheduler")
-        val patchNoiseCell = (scheduler == "orion5.7" || (scheduler == "orion5.8" || scheduler == "orion5.9"))
-        val patchDensitySimd = scheduler == "orion5.1" || scheduler == "orion5.2" || scheduler == "orion5.5" || scheduler == "orion5.6" ||
-            System.getProperty("orion.patchDensitySimd") == "true"
-        val patchImprovedNoise = scheduler == "orion5.2" || scheduler == "orion5.5" || scheduler == "orion5.6" || (scheduler == "orion5.7" || (scheduler == "orion5.8" || scheduler == "orion5.9")) ||
-            System.getProperty("orion.patchImprovedNoise") == "true"
-        val patchAllocations = scheduler == "orion5.3" || scheduler == "orion5.4" || scheduler == "orion5.5" || scheduler == "orion5.6" || (scheduler == "orion5.7" || (scheduler == "orion5.8" || scheduler == "orion5.9")) ||
-            System.getProperty("orion.patchAllocations") == "true"
-        val patchRegionChunkMemo = scheduler == "orion5.5" || scheduler == "orion5.6" || (scheduler == "orion5.7" || (scheduler == "orion5.8" || scheduler == "orion5.9")) || System.getProperty("orion.patchRegionChunkMemo") == "true"
+        val profile = Orion5Profile.current
+        val patchNoiseCell = profile.noiseCell
+        val patchDensitySimd = profile.densitySimd || System.getProperty("orion.patchDensitySimd") == "true"
+        val patchImprovedNoise = profile.improvedNoise || System.getProperty("orion.patchImprovedNoise") == "true"
+        val patchAllocations = profile.allocations || System.getProperty("orion.patchAllocations") == "true"
+        val patchRegionChunkMemo = profile.regionMemo || System.getProperty("orion.patchRegionChunkMemo") == "true"
         if (LightSwapPatch.enabled) {
             System.err.println("[OrionPatchAgent] will patch ${LightSwapPatch.targets} on load (light swap, finding #76, mode=${LightSwapPatch.mode})")
             inst.addTransformer(LightSwapTransformer())
@@ -118,7 +125,7 @@ object OrionPatchAgent {
         if (patchBiomeMemo) System.err.println("[OrionPatchAgent] will patch $SURFACE_RULES_BIOME_CONDITION on load")
         if (patchStructureGenState) System.err.println(
             "[OrionPatchAgent] will patch $STRONGHOLD_PIECES, $STRONGHOLD_PIECE_WEIGHT, " +
-                "$NETHER_FORTRESS_PIECES, $NETHER_FORTRESS_PIECE_WEIGHT on load"
+                "$NETHER_FORTRESS_START on load"
         )
         if (detectStructureGenRaces) {
             System.err.println("[OrionPatchAgent] will instrument race-detection probes on $STRONGHOLD_PIECES, $STRONGHOLD_PIECE_WEIGHT")
@@ -190,6 +197,7 @@ object OrionPatchAgent {
             }""")
             resortPatched = true
         })
+        if (PoiWrites.verify) inst.addTransformer(SingleClassTransformer(PoiWrites.SECTIONS, PoiWrites::patch))
         if (OldChunkScan.enabled) {
             inst.addTransformer(SingleClassTransformer(REGION_FILE_STORAGE) { cc ->
                 val twoArgGetRegion = cc.declaredMethods.any { it.name == "getRegionFile" && it.parameterTypes.size == 2 }
@@ -221,6 +229,12 @@ object OrionPatchAgent {
             })
         }
         inst.addTransformer(Transformer(patchReentrancy, patchBiomeMemo, patchStructureGenState, patchDfc, patchParallelSteps, patchWorldgenLight, patchDensitySimd, patchImprovedNoise, patchAllocations, patchRegionChunkMemo, patchNoiseCell))
+        if (profile.v510) TerrainPatch.install(inst)
+        if (profile.v59 && java.lang.Boolean.getBoolean("orion.lightAllocation")) {
+            for (target in listOf(LightPagesPatch.MAP, LightPagesPatch.SKY, LightPagesPatch.BLOCK)) {
+                inst.addTransformer(SingleClassTransformer(target, LightAllocationPatch::patch))
+            }
+        }
     }
 
     private class SingleClassTransformer(private val target: String, private val patch: (CtClass) -> Unit) : ClassFileTransformer {
@@ -307,7 +321,6 @@ object OrionPatchAgent {
             val dotted = className.replace('/', '.')
             val legacyNoiseCell = patchNoiseCell && dotted in DensityCellPatch.targets &&
                 loader?.getResource("net/minecraft/world/level/levelgen/NoiseChunk\$NoiseInterpolator.class") != null
-            val structureGenTargets = setOf(STRONGHOLD_PIECES, STRONGHOLD_PIECE_WEIGHT, NETHER_FORTRESS_PIECES, NETHER_FORTRESS_PIECE_WEIGHT)
             val handled = legacyNoiseCell || (patchReentrancy && (dotted == BLOCKABLE_EVENT_LOOP || dotted == SERVER_CHUNK_CACHE)) ||
                 (patchBiomeMemo && dotted == SURFACE_RULES_BIOME_CONDITION) ||
                 (patchStructureGenState && dotted in structureGenTargets) ||
@@ -335,7 +348,7 @@ object OrionPatchAgent {
                     SURFACE_RULES_BIOME_CONDITION -> patchBiomeConditionSource(loader, classfileBuffer)
                     STRONGHOLD_PIECES -> patchStrongholdPieces(loader, classfileBuffer)
                     STRONGHOLD_PIECE_WEIGHT -> patchPieceWeightPlaceCount(loader, classfileBuffer)
-                    NETHER_FORTRESS_PIECES -> patchOuterPlaceCountUsage(loader, classfileBuffer, NETHER_FORTRESS_PIECE_WEIGHT)
+                    NETHER_FORTRESS_START -> patchFortressStart(loader, classfileBuffer)
                     DENSITY_FUNCTIONS_AP2 -> patchAp2(loader, classfileBuffer, patchDfc, patchAllocations)
                     SURFACE_RULES_CONTEXT -> patchSurfaceRulesContext(loader, classfileBuffer)
                     SURFACE_RULES_SEQUENCE_RULE -> patchSequenceRule(loader, classfileBuffer)
@@ -601,14 +614,34 @@ object OrionPatchAgent {
             return bytes
         }
 
-        // NetherFortressPieces' own static methods touch PieceWeight.placeCount directly,
-        // same as StrongholdPieces does — no static state of its own to redirect otherwise.
-        private fun patchOuterPlaceCountUsage(loader: ClassLoader?, original: ByteArray, pieceWeightFqcn: String): ByteArray {
-            val cc: CtClass = pool(loader).makeClass(java.io.ByteArrayInputStream(original))
-            redirectPlaceCount(cc, pieceWeightFqcn)
-            val bytes = cc.toBytecode()
-            cc.detach()
-            return bytes
+        // The start resets the counters and the bridge increments them. Each fortress
+        // must own both lists, including the mutable weights stored in those lists.
+        private fun patchFortressStart(loader: ClassLoader?, original: ByteArray): ByteArray {
+            val cc = pool(loader).makeClass(original.inputStream())
+            try {
+                val w = NETHER_FORTRESS_PIECE_WEIGHT
+                cc.addMethod(javassist.CtNewMethod.make("""
+                    private static $w[] orionWeights($w[] definitions) {
+                        $w[] weights = new $w[definitions.length];
+                        for (int i = 0; i < weights.length; i++) {
+                            $w def = definitions[i];
+                            weights[i] = new $w(def.pieceClass, def.weight, def.maxPlaceCount, def.allowInRow);
+                        }
+                        return weights;
+                    }
+                """, cc))
+                val arrays = mutableSetOf("BRIDGE_PIECE_WEIGHTS", "CASTLE_PIECE_WEIGHTS")
+                cc.instrument(object : javassist.expr.ExprEditor() {
+                    override fun edit(f: javassist.expr.FieldAccess) {
+                        if (!f.isReader || f.className != NETHER_FORTRESS_PIECES || !arrays.remove(f.fieldName)) return
+                        f.replace("{ \$_ = orionWeights(\$proceed()); }")
+                    }
+                })
+                check(arrays.isEmpty()) { "Missing fortress weight arrays: $arrays" }
+                return cc.toBytecode().also { fortressPatched = true }
+            } finally {
+                cc.detach()
+            }
         }
 
         // DFC Stage 1 integration (findings #57/#58/#59). #59's first cut cached
@@ -766,11 +799,21 @@ object OrionPatchAgent {
         // safe here, unlike Ap2's scratch buffer.
         private fun patchAquiferMutableDouble(loader: ClassLoader?, original: ByteArray): ByteArray {
             val cc: CtClass = pool(loader).makeClass(java.io.ByteArrayInputStream(original))
+            val local = TerrainPatch.aquifer && TerrainPatch.supported(loader)
+            if (local) {
+                // Like shouldScheduleFluidUpdate, the scratch value belongs to this NoiseChunk's aquifer.
+                val type = "org.apache.commons.lang3.mutable.MutableDouble"
+                cc.addField(CtField.make("private final $type orionBarrier;", cc), "new $type()")
+            }
             var matches = 0
             cc.getDeclaredMethod("computeSubstance").instrument(object : javassist.expr.ExprEditor() {
                 override fun edit(e: javassist.expr.NewExpr) {
                     if (e.className == "org.apache.commons.lang3.mutable.MutableDouble") {
                         matches++
+                        if (local) {
+                            e.replace("{ this.orionBarrier.setValue($1); \$_ = this.orionBarrier; }")
+                            return
+                        }
                         e.replace(
                             """{
                                 ${'$'}_ = (org.apache.commons.lang3.mutable.MutableDouble)

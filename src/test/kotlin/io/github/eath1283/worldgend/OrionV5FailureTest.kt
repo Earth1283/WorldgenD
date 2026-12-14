@@ -2,6 +2,9 @@ package io.github.eath1283.worldgend
 
 import java.io.File
 import java.util.concurrent.CompletableFuture
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.test.Test
 import kotlin.test.assertContains
 import kotlin.test.assertEquals
@@ -32,6 +35,30 @@ class OrionV5FailureTest {
                 Int::class.javaPrimitiveType, Any::class.java, Boolean::class.javaPrimitiveType),
             Any(), Poller::class.java.getMethod("pollTask"), poller, 2, telemetryFile,
         )
+    }
+
+    @Test
+    fun pollerStillRunsWhileSubmissionIsPaused() {
+        val requested = CountDownLatch(1)
+        val paused = AtomicBoolean(true)
+        val result = CompletableFuture.supplyAsync {
+            scheduler(false).fill(listOf(0 to 0),
+                pauseAdmission = {
+                    val wait = paused.get()
+                    requested.countDown()
+                    wait
+                },
+                onPoll = {
+                    if (requested.count == 0L) paused.set(false)
+                    false
+                },
+                onComplete = { _, _, _, _, _ -> check(!paused.get()) })
+        }
+        try {
+            assertEquals(1, result.get(5, TimeUnit.SECONDS).ok)
+        } finally {
+            paused.set(false)
+        }
     }
 
     @Test

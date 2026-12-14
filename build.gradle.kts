@@ -59,15 +59,22 @@ tasks.register("printRuntimeClasspath") {
     doLast { println(sourceSets.main.get().runtimeClasspath.asPath) }
 }
 
-// #49: standalone -javaagent jar (agent code + javassist bundled) so the reentrancy
-// patch can be toggled per-run with a JVM flag, independent of the app's own classpath.
-// Hand-rolled fat jar (no shadow plugin) — just this project's classes plus javassist's
-// jar contents unpacked, filtered to the one class this agent actually needs.
+// Keep the transformers and the helpers their injected bytecode calls in the agent.
+// The launcher supplies the regular runtime classpath, including Kotlin.
 tasks.register<Jar>("agentJar") {
     dependsOn("classes")
     archiveFileName.set("orion-agent.jar")
     from(sourceSets.main.get().output) {
-        include("io/github/eath1283/worldgend/OrionPatchAgent*.class")
+        include("io/github/eath1283/worldgend/*Patch*.class")
+        include("io/github/eath1283/worldgend/Orion5Profile*.class")
+        include("io/github/eath1283/worldgend/OrionTrace*.class")
+        include("io/github/eath1283/worldgend/OldChunkScan*.class")
+        include("io/github/eath1283/worldgend/RegionChunkMemo*.class")
+        include("io/github/eath1283/worldgend/Volume*.class")
+        include("io/github/eath1283/worldgend/MaterialPlan*.class")
+        include("io/github/eath1283/worldgend/ClimateIndex*.class")
+        include("io/github/eath1283/worldgend/AquiferGrid*.class")
+        include("io/github/eath1283/worldgend/PoiWrites*.class")
         include("io/github/eath1283/worldgend/MemoizingPredicate*.class")
         include("io/github/eath1283/worldgend/OrionParallelSteps*.class")
         include("io/github/eath1283/worldgend/OrionServerThread*.class")

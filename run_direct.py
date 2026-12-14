@@ -19,7 +19,11 @@ classpath = subprocess.run(
 ).stdout.strip().splitlines()[-1]
 
 args = sys.argv[1:]
-if "-Dscheduler=orion5.1" in args or "-Dscheduler=orion5.2" in args or "-Dscheduler=orion5.5" in args or "-Dscheduler=orion5.6" in args or "-Dscheduler=orion5.7" in args or "-Dscheduler=orion5.8" in args or "-Dscheduler=orion5.9" in args or "-Dorion.patchDensitySimd=true" in args:
+if ("-Dscheduler=orion5.10" in args and "-XX:+UseParallelGC" in args
+        and not {"-XX:+UseCompactObjectHeaders", "-XX:-UseCompactObjectHeaders"}.intersection(args)):
+    args = ["-XX:+UseCompactObjectHeaders", *args]
+vector = {f"-Dscheduler=orion5.{i}" for i in (1, 2, 5, 6, 7, 8, 9, 10)}
+if vector.intersection(args) or "-Dorion.patchDensitySimd=true" in args:
     if "--add-modules=jdk.incubator.vector" not in args:
         args = ["--add-modules=jdk.incubator.vector", *args]
 os.execvp("java", ["java", *args, "-cp", classpath, "io.github.eath1283.worldgend.HeadlessWorldgenKt"])

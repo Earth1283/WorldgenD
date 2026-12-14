@@ -1,0 +1,18 @@
+reference,label,version,dimension,x,z,nbt_path,original,extended
+preview_legacyRelease_t1_r1_base,legacyRelease_t1_r1_base,26.1.1,overworld,94,99,minecraft:mineshaft/Children/99/hps,0,1
+preview_legacyRelease_t1_r1_candidate,legacyRelease_t1_r1_candidate,26.1.1,overworld,94,99,minecraft:mineshaft/Children/99/hps,0,1
+preview_negative_t2_r1_base,negative_t2_r1_base,26.3,overworld,-102,-110,minecraft:stronghold/Children/15/Chest,0,1
+preview_negative_t2_r1_base,negative_t2_r1_base,26.3,overworld,-102,-110,minecraft:stronghold/Children/19/Mob,0,1
+preview_negative_t2_r1_base,negative_t2_r1_base,26.3,overworld,-102,-110,minecraft:stronghold/Children/38/Chest,0,1
+preview_negative_t2_r1_fast,negative_t2_r1_fast,26.3,overworld,-102,-110,minecraft:stronghold/Children/15/Chest,0,1
+preview_negative_t2_r1_fast,negative_t2_r1_fast,26.3,overworld,-102,-110,minecraft:stronghold/Children/19/Mob,0,1
+preview_negative_t2_r1_fast,negative_t2_r1_fast,26.3,overworld,-102,-110,minecraft:stronghold/Children/38/Chest,0,1
+preview_negative_t2_r1_verify,negative_t2_r1_verify,26.3,overworld,-102,-110,minecraft:stronghold/Children/15/Chest,0,1
+preview_negative_t2_r1_verify,negative_t2_r1_verify,26.3,overworld,-102,-110,minecraft:stronghold/Children/19/Mob,0,1
+preview_negative_t2_r1_verify,negative_t2_r1_verify,26.3,overworld,-102,-110,minecraft:stronghold/Children/38/Chest,0,1
+preview_outskirts_t3_r1_base,outskirts_t3_r1_base,26.3,the_nether,177,184,minecraft:fortress/Children/44/Mob,0,1
+preview_outskirts_t3_r1_fast,outskirts_t3_r1_fast,26.3,the_nether,177,184,minecraft:fortress/Children/44/Mob,0,1
+preview_wider_t5_r1_base,wider_t5_r1_base,26.3,overworld,220,226,minecraft:ocean_ruin_cold/Children/9/BB,3503 32 3634 3509 38 3639,3503 33 3634 3509 39 3639
+preview_wider_t5_r1_base,wider_t5_r1_base,26.3,overworld,220,226,minecraft:ocean_ruin_cold/Children/9/TPY,32,33
+preview_wider_t5_r1_fast,wider_t5_r1_fast,26.3,overworld,220,226,minecraft:ocean_ruin_cold/Children/9/BB,3503 32 3634 3509 38 3639,3503 33 3634 3509 39 3639
+preview_wider_t5_r1_fast,wider_t5_r1_fast,26.3,overworld,220,226,minecraft:ocean_ruin_cold/Children/9/TPY,32,33
